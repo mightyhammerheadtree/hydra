@@ -1,19 +1,27 @@
 #!/usr/bin/env node
-// larpview static server — serves the framework-free browser client in web/.
+// larpview — open your LarpCode desktop client in a browser tab.
 //
 //   node server.ts [--host 127.0.0.1] [--port 3100]
 //
-// Zero required flags. The page talks *directly* to your LarpCode server;
-// LarpCode's server allows localhost origins, so no proxy is needed.
+// Zero required flags. The LarpCode server (the desktop app's managed
+// service, or a manual `larpcode serve`) already embeds and serves the
+// exact desktop frontend, so larpview doesn't re-implement any of it:
+// its job is to find that server and hand the browser over to it.
+// GET /open — and any unknown path, for SPA deep links — 302-redirects
+// to the discovered service; the landing page at / auto-opens it too.
+// The browser ends up on LarpCode's own origin, so the desktop app and
+// the browser tab are simply two clients of the same server, syncing
+// live, with larpview itself spawning and storing nothing.
 //
-// Auto-connect: the LarpCode desktop app runs its own managed server
-// instance and records {url, password, pid} in a registration file under its
-// state directory. When bound to loopback, this server reads that file
-// (see discoverLarpcodeService) and exposes it at GET /discovery so a
-// first-run page can connect with no setup at all. Override the search with
-// LARPVIEW_DISCOVERY_FILE=<path to a registration json>. This server
-// otherwise only serves static files from web/ (index.html, app.js, api.js,
-// m3svelte.js, style.css) with ETag revalidation and gzip for text assets.
+// Auto-discovery: the desktop app records {url, password, pid} in a
+// registration file under its state directory. When bound to loopback,
+// this server reads that file (see discoverLarpcodeService), verifies
+// the endpoint really is LarpCode (probeService checks the LarpCode-only
+// /_larpcode/settings route — OpenCode speaks the same /api/* protocol
+// and must not win auto-discovery), and exposes it at GET /discovery.
+// Override the search with LARPVIEW_DISCOVERY_FILE=<registration json>.
+// Everything else is static files from web/ (just the landing page now)
+// with ETag revalidation and gzip.
 //
 // Runs directly on Node ≥ 22.18 (built-in type stripping); no build step.
 import http from 'node:http';
@@ -163,10 +171,9 @@ export async function discoverLarpcodeService(
 
 const isLoopbackHost = (h: string): boolean => h === '127.0.0.1' || h === '::1' || h === 'localhost';
 
-// Static assets are few and small (largest: the 1.3 MB m3svelte bundle), so
-// cache each file's bytes — plus a pre-gzipped copy — keyed by mtime/size.
-// Repeat loads then cost a 304 revalidation instead of re-sending the body,
-// and gzip cuts the bundle's transfer from ~1.3 MB to ~280 KB.
+// Static assets are few and small (just the landing page), so cache each
+// file's bytes — plus a pre-gzipped copy — keyed by mtime/size. Repeat
+// loads then cost a 304 revalidation instead of re-sending the body.
 const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
 const MAX_CACHED_BYTES = 8 * 1024 * 1024;
 
@@ -232,13 +239,27 @@ export function startStaticServer(opts: { host?: string; port?: number; discover
   const server = http.createServer(async (req, res) => {
     try {
       let urlPath: string;
+      let search = '';
       try {
-        urlPath = decodeURIComponent(new URL(req.url || '/', 'http://localhost').pathname);
+        const u = new URL(req.url || '/', 'http://localhost');
+        urlPath = decodeURIComponent(u.pathname);
+        search = u.search;
       } catch {
         res.writeHead(400, { 'content-type': 'text/plain' });
         res.end('bad request\n');
         return;
       }
+      // Hand the browser to the discovered LarpCode service's own UI.
+      // Loopback-only, like /discovery: the target URL comes from a local
+      // registration file and must never be served to remote callers.
+      const redirectToService = async (suffix: string): Promise<boolean> => {
+        if (!loopback) return false;
+        const found = await discoveryCached();
+        if (!found) return false;
+        res.writeHead(302, { location: found.url + suffix, 'cache-control': 'no-store' });
+        res.end();
+        return true;
+      };
       if (urlPath === '/discovery') {
         // Loopback-only: this hands the desktop service password to the page,
         // which is fine on your own machine and never exposed beyond it.
@@ -250,6 +271,12 @@ export function startStaticServer(opts: { host?: string; port?: number; discover
         res.end(JSON.stringify(found ?? { error: 'no larpcode service registration found' }) + '\n');
         return;
       }
+      if (urlPath === '/open') {
+        if (await redirectToService('/')) return;
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('No running LarpCode service found. Start the LarpCode desktop app (or run `larpcode serve`), then try again.\n');
+        return;
+      }
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
       const filePath = path.normalize(path.join(WEB_DIR, rel));
       if (!filePath.startsWith(WEB_DIR)) {
@@ -259,6 +286,10 @@ export function startStaticServer(opts: { host?: string; port?: number; discover
       }
       const st = await stat(filePath).catch(() => null);
       if (!st || !st.isFile()) {
+        // Not a larpview file — likely an SPA deep link into the LarpCode
+        // client (e.g. /session/<id>). Hand it to that client's own
+        // router on its origin, path and query preserved.
+        if (await redirectToService(urlPath + search)) return;
         res.writeHead(404, { 'content-type': 'text/plain' });
         res.end('not found\n');
         return;
@@ -314,11 +345,11 @@ async function main(): Promise<void> {
   const host = flag('--host') || '127.0.0.1';
   const port = Number(flag('--port') || 3100);
   const server = await startStaticServer({ host, port });
-  console.log('larpview — LarpCode client for the browser');
-  console.log(`  UI        : http://${host}:${port}/`);
-  console.log('  LarpCode  : auto-connects to the desktop app service when found; else `larpcode serve`');
+  console.log('larpview — your LarpCode desktop client, in a browser tab');
+  console.log(`  Open      : http://${host}:${port}/  (hands you over to your running LarpCode server's own UI)`);
+  console.log('  Bookmark  : http://' + host + ':' + port + '/open  (straight to the client)');
   void discoverLarpcodeService().then((d) => {
-    if (d) console.log(`  Desktop   : found running service at ${d.url} — the page will auto-connect`);
+    if (d) console.log(`  Desktop   : found running LarpCode service at ${d.url} — the page will open it`);
   }).catch(() => {});
   console.log(`  Page auth : ${host === '127.0.0.1' || host === 'localhost' ? 'open to local tabs' : 'WARNING: bound beyond loopback'}`);
   console.log('  Ctrl+C to stop');
