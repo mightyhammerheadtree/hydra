@@ -1,8 +1,8 @@
 # larpview
 
-Your LarpCode desktop client, in a browser tab.
+Your [LarpCode](https://github.com/Tazmyan/LarpCode) desktop client, in a browser tab.
 
-The LarpCode server already serves the exact desktop UI. larpview finds
+The [LarpCode](https://github.com/Tazmyan/LarpCode) server already serves the exact desktop UI. larpview finds
 your running LarpCode server, verifies it really is LarpCode, and opens
 it in your browser already signed in — same chats, same tools (files,
 terminal, edits, everything server-side), because it is the same app on
