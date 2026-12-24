@@ -1484,6 +1484,19 @@ impl Reactor {
 // helpers
 // ---------------------------------------------------------------------------
 
+/// Constant-time byte equality (no early exit on the first differing
+/// byte; a length difference is folded into the accumulator).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: u8 = if a.len() == b.len() { 0 } else { 1 };
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = if i < a.len() { a[i] } else { 0 };
+        let y = if i < b.len() { b[i] } else { 0 };
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Query-string auth gate: when the server was started with --auth, the
 /// request must carry ?key=<secret>.
 fn auth_ok(key: Option<&String>, req_path: &str) -> bool {
@@ -1493,7 +1506,7 @@ fn auth_ok(key: Option<&String>, req_path: &str) -> bool {
         None => return false,
     };
     for (a, b) in parse_query(query) {
-        if a == "key" && b == *k {
+        if a == "key" && ct_eq(b.as_bytes(), k.as_bytes()) {
             return true;
         }
     }

@@ -37,7 +37,9 @@ function hasKey(query) {
   if (!AUTH) return true;
   return String(query || '').split('&').some((kv) => {
     const eq = kv.indexOf('=');
-    return kv.slice(0, eq) === 'key' && decodeURIComponent(kv.slice(eq + 1)) === AUTH;
+    if (eq < 0 || kv.slice(0, eq) !== 'key') return false;
+    try { return HYDRA.keyEquals(decodeURIComponent(kv.slice(eq + 1))); }
+    catch (e) { return false; }
   });
 }
 const HOST = process.env.HYDRA_HOST || '0.0.0.0';
@@ -176,7 +178,7 @@ function bunHydraHandler(ws) {
         streams.set(fr.sid, st);
         bstats.hydraStreams++;
         if (proto === 1) {
-          const sock = net.connect({ port, host });
+          const sock = net.connect({ port, host, lookup: HYDRA.policyLookup });
           st.sock = sock;
           sock.setNoDelay(true);
           sock.on('connect', () => {
@@ -377,7 +379,7 @@ function bunWispHandler(ws) {
         return;
       }
       if (streamType !== 0x01) { send(wf(0x04, sid, Buffer.from([0x03]))); return; }
-      const sock = net.connect({ port, host });
+      const sock = net.connect({ port, host, lookup: HYDRA.policyLookup });
       const st = { sock };
       streams.set(sid, st);
       bstats.wispStreams++;
@@ -451,7 +453,7 @@ function bunTunnel(ws, target) {
   const req = 'GET ' + urlPath + ' HTTP/1.1\r\nHost: ' + host +
     '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ' + key +
     '\r\nSec-WebSocket-Version: 13\r\nOrigin: ' + (secure ? 'https' : 'http') + '://' + host + '\r\n\r\n';
-  const sock = secure ? tls.connect({ host, port, servername: host }) : net.connect({ host, port });
+  const sock = secure ? tls.connect({ host, port, servername: host, lookup: HYDRA.policyLookup }) : net.connect({ host, port, lookup: HYDRA.policyLookup });
   let upgraded = false;
   let rbuf = Buffer.alloc(0);
   bstats.tunnels++;

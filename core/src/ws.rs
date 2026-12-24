@@ -11,6 +11,13 @@ pub const OP_PONG: u8 = 0xA;
 
 pub const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B42";
 
+/// Hard cap on one WebSocket frame payload (and on a reassembled fragmented
+/// message). Without a bound a client could claim a gigantic frame and make
+/// the reactor buffer it unboundedly; 16 MiB is far above anything the
+/// Hydra/WISP clients legitimately send in one message (they batch/data-
+/// frame far below this) and keeps a single conn's memory bounded.
+pub const MAX_PAYLOAD: u64 = 16 << 20;
+
 #[derive(Debug, PartialEq)]
 pub struct Frame {
     pub fin: bool,
@@ -46,7 +53,7 @@ pub fn try_parse(buf: &[u8]) -> Option<(Frame, usize)> {
         len = u64::from_be_bytes(b);
         off = 10;
     }
-    if len > (1 << 30) {
+    if len > MAX_PAYLOAD {
         return Some((Frame { fin, opcode, payload: Vec::new() }, 0)); // caller closes
     }
     let mask_len = if masked { 4 } else { 0 };

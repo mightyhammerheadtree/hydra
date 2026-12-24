@@ -220,3 +220,23 @@ wire protocol, Unity WebGL notes, and benchmarks.
 Without `--auth`, anyone who can reach your port has an open proxy (same as
 an unauthenticated WISP server). For anything public, always run with
 `--auth "a-long-random-secret"` — see "Security" in [GUIDE.md](GUIDE.md).
+
+Hardening (all optional, off by default so local/LAN setups keep working):
+
+| Server | Block private/loopback destinations | Cap streams per connection |
+|---|---|---|
+| Rust core | `--deny-private` | `--max-streams-per-conn N` (default 1024, 0 = unlimited) |
+| Node/Bun edge | `HYDRA_DENY_PRIVATE=1` | `HYDRA_MAX_STREAMS_PER_CONN=N` (default 1024, 0 = unlimited) |
+
+`--deny-private` / `HYDRA_DENY_PRIVATE=1` refuses outbound connections
+(TCP, UDP, `/f/` fetch, WS tunnel) to loopback, RFC1918, CGNAT,
+link-local (incl. the cloud metadata address `169.254.169.254`),
+benchmarking, multicast/reserved and IPv6 ULA/link-local destinations —
+SSRF protection for publicly reachable servers. Notes:
+
+- The **Rust core verifies upstream TLS certificates** by default
+  (system CA store + hostname check for `https://` upstreams); the Node
+  edge uses Node's built-in verification.
+- Frame/message size caps (16 MiB) and per-connection stream caps bound
+  memory an established client can pin.
+- Stream-migration tokens are OS-CSPRNG generated (`/dev/urandom`).

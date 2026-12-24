@@ -42,15 +42,16 @@ fn now_ms() -> f64 {
 }
 
 fn rand_sid() -> String {
-    // 16 hex chars from address-space + time entropy; server-side only,
-    // not used for anything secret beyond jar isolation.
-    let t = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let a = &t as *const u128 as usize;
-    let b = &t as *const u128 as *const u64 as usize;
-    format!("{:016x}", (a ^ b.rotate_left(17) ^ t as usize) as u64)
+    // 16 hex chars (8 bytes from the OS CSPRNG via proto::rand_token).
+    // The sid is a bearer token for the cookie/storage jar behind /f/, so
+    // it must be unguessable — the old version was a deterministic function
+    // of the current nanosecond timestamp and effectively predictable.
+    let tok = crate::proto::rand_token();
+    let mut s = String::with_capacity(16);
+    for b in &tok[..8] {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
 }
 
 impl Sessions {

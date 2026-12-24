@@ -33,6 +33,7 @@ type SslMethod = *const c_void;
 
 // SSL_ctrl commands (from OpenSSL headers; stable across 1.1/3.x)
 const SSL_CTRL_SET_TLSEXT_HOSTNAME: c_int = 55;
+const SSL_VERIFY_PEER: c_int = 0x01;
 
 #[allow(non_snake_case)]
 pub struct TlsApi {
@@ -51,6 +52,12 @@ pub struct TlsApi {
     f_pending: unsafe extern "C" fn(Ssl) -> c_int,
     f_get_error: unsafe extern "C" fn(Ssl, c_int) -> c_int,
     f_shutdown: unsafe extern "C" fn(Ssl) -> c_int,
+    // Optional (present in OpenSSL 1.1+): peer verification for https
+    // upstreams. When a symbol is missing verification stays off (the old
+    // behaviour) rather than failing the whole TLS load.
+    f_ctx_set_verify: Option<unsafe extern "C" fn(SslCtx, c_int, *mut c_void)>,
+    f_ctx_default_verify_paths: Option<unsafe extern "C" fn(SslCtx) -> c_int>,
+    f_set1_host: Option<unsafe extern "C" fn(Ssl, *const c_char) -> c_int>,
 }
 
 fn sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
@@ -92,10 +99,24 @@ impl TlsApi {
                 let pending: unsafe extern "C" fn(Ssl) -> c_int = sym(lib, "SSL_pending")?;
                 let get_error: unsafe extern "C" fn(Ssl, c_int) -> c_int = sym(lib, "SSL_get_error")?;
                 let shutdown: unsafe extern "C" fn(Ssl) -> c_int = sym(lib, "SSL_shutdown")?;
+                let ctx_set_verify: Option<unsafe extern "C" fn(SslCtx, c_int, *mut c_void)> =
+                    sym(lib, "SSL_CTX_set_verify");
+                let ctx_default_verify_paths: Option<unsafe extern "C" fn(SslCtx) -> c_int> =
+                    sym(lib, "SSL_CTX_set_default_verify_paths");
+                let set1_host: Option<unsafe extern "C" fn(Ssl, *const c_char) -> c_int> =
+                    sym(lib, "SSL_set1_host");
 
                 let ctx = ctx_new(tls_client_method());
                 if ctx.is_null() {
                     return None;
+                }
+                // Verify upstream certificates against the system CA store
+                // by default (previously any certificate was accepted).
+                if let Some(f) = ctx_set_verify {
+                    f(ctx, SSL_VERIFY_PEER, std::ptr::null_mut());
+                }
+                if let Some(f) = ctx_default_verify_paths {
+                    f(ctx);
                 }
                 return Some(TlsApi {
                     _lib: lib,
@@ -113,6 +134,9 @@ impl TlsApi {
                     f_pending: pending,
                     f_get_error: get_error,
                     f_shutdown: shutdown,
+                    f_ctx_set_verify: ctx_set_verify,
+                    f_ctx_default_verify_paths: ctx_default_verify_paths,
+                    f_set1_host: set1_host,
                 });
             }
         }
@@ -132,11 +156,15 @@ impl TlsApi {
             unsafe { (self.f_free)(ssl) };
             return Err(io::Error::new(io::ErrorKind::Other, "SSL_set_fd failed"));
         }
-        if !hostname.is_empty() && hostname.parse::<std::net::Ipv4Addr>().is_err() {
-            // SNI (skip for raw IPs, as browsers do)
+        if !hostname.is_empty() && hostname.parse::<std::net::IpAddr>().is_err() {
+            // SNI + hostname verification (skip both for raw IPs, as
+            // browsers do; verification only if the symbol was loaded)
             if let Ok(cname) = CString::new(hostname) {
                 unsafe {
                     (self.f_ctrl)(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, 0, cname.as_ptr() as *mut c_void);
+                    if let Some(f) = self.f_set1_host {
+                        f(ssl, cname.as_ptr());
+                    }
                 }
             }
         }

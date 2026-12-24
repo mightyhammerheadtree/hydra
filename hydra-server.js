@@ -32,6 +32,7 @@ const https = require('https');
 const net = require('net');
 const tls = require('tls');
 const dgram = require('dgram');
+const dns = require('dns');
 const crypto = require('crypto');
 const zlib = require('zlib');
 const fs = require('fs');
@@ -55,13 +56,120 @@ const AUTH = (() => {
   if (i > 0 && process.argv[i + 1]) return process.argv[i + 1];
   return process.env.HYDRA_AUTH || null;
 })();
+function keyEquals(got) {
+  // Constant-time compare: hash both sides to fixed length, then
+  // timingSafeEqual (no early-exit string === on the secret).
+  const a = crypto.createHash('sha256').update(String(got)).digest();
+  const b = crypto.createHash('sha256').update(AUTH).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 function hasKey(u) {
   if (!AUTH) return true;
   const q = (String(u).split('?')[1] || '');
   return q.split('&').some((kv) => {
     const eq = kv.indexOf('=');
-    return kv.slice(0, eq) === 'key' && decodeURIComponent(kv.slice(eq + 1)) === AUTH;
+    if (eq < 0 || kv.slice(0, eq) !== 'key') return false;
+    try { return keyEquals(decodeURIComponent(kv.slice(eq + 1))); }
+    catch (e) { return false; }
   });
+}
+
+// ---------------------------------------------------------------------------
+// destination policy + admission (opt-in, read from env per CONNECT so ops
+// can toggle without restart; off by default so loopback/LAN development
+// setups keep working — enable for publicly reachable servers)
+// ---------------------------------------------------------------------------
+
+function denyPrivateEnabled() {
+  return /^(1|true|yes)$/i.test(process.env.HYDRA_DENY_PRIVATE || '');
+}
+function maxStreamsPerConn() {
+  const n = parseInt(process.env.HYDRA_MAX_STREAMS_PER_CONN || '1024', 10);
+  return Number.isFinite(n) && n >= 0 ? n : 1024;
+}
+function validHost(h) {
+  if (typeof h !== 'string' || h.length === 0 || h.length > 255) return false;
+  for (let i = 0; i < h.length; i++) {
+    const c = h.charCodeAt(i);
+    if (c <= 32 || c === 127) return false;
+  }
+  return true;
+}
+function isDeniedIp(ip) {
+  if (!ip) return false;
+  let s = String(ip).toLowerCase();
+  if (s.startsWith('[')) s = s.slice(1);
+  if (s.endsWith(']')) s = s.slice(0, -1);
+  const pct = s.indexOf('%');
+  if (pct >= 0) s = s.slice(0, pct);
+  if (net.isIPv4(s)) {
+    const o = s.split('.').map(Number);
+    return o[0] === 0 || o[0] === 10 || o[0] === 127 || o[0] >= 224 ||
+      (o[0] === 100 && (o[1] & 0xc0) === 0x40) ||
+      (o[0] === 169 && o[1] === 254) ||
+      (o[0] === 172 && (o[1] & 0xf0) === 16) ||
+      (o[0] === 192 && o[1] === 168) ||
+      (o[0] === 198 && (o[1] & 0xfe) === 18);
+  }
+  if (net.isIPv6(s)) {
+    if (s === '::1' || s === '::') return true;
+    const groups = s.split(':');
+    if (groups.length === 8 && groups.slice(0, 7).every((g) => /^0*$/.test(g))) return true; // expanded :: / ::1
+    if (s.startsWith('::ffff:')) {
+      const tail = s.slice(7);
+      if (net.isIPv4(tail)) return isDeniedIp(tail);
+      const m = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (m) {
+        const hi = parseInt(m[1], 16), lo = parseInt(m[2], 16);
+        return isDeniedIp(((hi >> 8) & 255) + '.' + (hi & 255) + '.' + ((lo >> 8) & 255) + '.' + (lo & 255));
+      }
+      return true; // mapped form we cannot classify: fail closed
+    }
+    const f = parseInt(groups[0] || '0', 16);
+    return (f & 0xffc0) === 0xfe80 || (f & 0xfe00) === 0xfc00 || (f & 0xff00) === 0xff00;
+  }
+  return false;
+}
+// dns.lookup replacement for net/tls/http connect: when the deny policy is
+// on, denied resolved addresses are filtered out (error if none remain).
+// When off it delegates to dns.lookup unchanged.
+function policyLookup(hostname, options, callback) {
+  if (typeof options === 'function') { callback = options; options = {}; }
+  if (!denyPrivateEnabled()) return dns.lookup(hostname, options, callback);
+  const wantAll = !!(options && options.all);
+  dns.lookup(hostname, Object.assign({}, options, { all: true }), (err, addrs) => {
+    if (err) return callback(err);
+    const ok = (addrs || []).filter((a) => !isDeniedIp(a.address));
+    if (!ok.length) {
+      const e = new Error('destination denied by HYDRA_DENY_PRIVATE policy: ' + hostname);
+      e.code = 'EHYDRA_DENIED';
+      return callback(e);
+    }
+    if (wantAll) return callback(null, ok);
+    return callback(null, ok[0].address, ok[0].family);
+  });
+}
+// UDP CONNECT targets: single-flight coalescing + 30s positive cache
+// (repeated streams to the same host previously re-resolved every time).
+const udpLookupCache = new Map();
+const udpLookupFlights = new Map();
+function lookupUdpTarget(host) {
+  const hit = udpLookupCache.get(host);
+  if (hit && hit.expires > Date.now()) return Promise.resolve(hit.addr);
+  let flight = udpLookupFlights.get(host);
+  if (flight) return new Promise((resolve) => flight.push(resolve));
+  flight = [];
+  udpLookupFlights.set(host, flight);
+  dns.lookup(host, (err, addr) => {
+    udpLookupFlights.delete(host);
+    const cbs = flight.splice(0);
+    if (!err && addr) {
+      if (udpLookupCache.size > 1024) udpLookupCache.clear();
+      udpLookupCache.set(host, { addr, expires: Date.now() + 30000 });
+    }
+    for (const r of cbs) r(err ? null : addr);
+  });
+  return new Promise((resolve) => flight.push(resolve));
 }
 const DIR = __dirname;
 const MAX_REWRITE = 32 * 1024 * 1024; // max HTML/CSS size we buffer+rewrite
@@ -211,6 +319,7 @@ function storeDocumentCookies(session, cookieStr, url) {
 // ---------------------------------------------------------------------------
 
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B42';
+const WS_MAX_PAYLOAD = 16 * 1024 * 1024; // per-frame and per-message cap
 const EMPTY = Buffer.alloc(0);
 
 function wsAcceptKey(key) {
@@ -265,6 +374,7 @@ function makeFrame(opcode, payload, mask) {
  */
 function attachWS(socket, opts) {
   const chunks = [];
+  let head = 0; // index of first unconsumed chunk (Array.shift() is O(n))
   let buffered = 0;
   let closed = false;
   let fragOpcode = 0;
@@ -284,9 +394,9 @@ function attachWS(socket, opts) {
 
   function peek(n) {
     if (buffered < n) return null;
-    if (chunks.length && chunks[0].length >= n) return chunks[0].subarray(0, n);
+    if (head < chunks.length && chunks[head].length >= n) return chunks[head].subarray(0, n);
     const out = Buffer.allocUnsafe(n);
-    let off = 0, i = 0;
+    let off = 0, i = head;
     while (off < n) {
       const c = chunks[i];
       const take = Math.min(c.length, n - off);
@@ -296,21 +406,23 @@ function attachWS(socket, opts) {
     return out;
   }
   function consume(n) {
-    while (n > 0 && chunks.length) {
-      const c = chunks[0];
-      if (c.length <= n) { buffered -= c.length; n -= c.length; chunks.shift(); }
-      else { chunks[0] = c.subarray(n); buffered -= n; n = 0; }
+    while (n > 0 && head < chunks.length) {
+      const c = chunks[head];
+      if (c.length <= n) { buffered -= c.length; n -= c.length; head++; }
+      else { chunks[head] = c.subarray(n); buffered -= n; n = 0; }
     }
+    if (head >= chunks.length) { chunks.length = 0; head = 0; }
+    else if (head > 64 && head * 2 >= chunks.length) { chunks.splice(0, head); head = 0; }
   }
   function readBytes(n) {
     if (buffered < n) return null;
-    if (chunks.length === 1 && chunks[0].length === n) {
-      const out = chunks[0]; consume(n); return out;
+    if (chunks.length - head === 1 && chunks[head].length === n) {
+      const out = chunks[head]; consume(n); return out;
     }
     const out = Buffer.allocUnsafe(n);
     let off = 0;
     while (off < n) {
-      const c = chunks[0];
+      const c = chunks[head];
       const take = Math.min(c.length, n - off);
       c.copy(out, off, 0, take);
       off += take; consume(take);
@@ -334,9 +446,10 @@ function attachWS(socket, opts) {
       } else if (len === 127) {
         const eh = peek(10); if (!eh) return;
         const big = eh.readBigUInt64BE(2);
-        if (big > 2n ** 31n) { closeConn(1009); return; }
+        if (big > BigInt(WS_MAX_PAYLOAD)) { closeConn(1009); return; }
         len = Number(big); off = 10;
       }
+      if (len > WS_MAX_PAYLOAD) { closeConn(1009); return; }
       let maskKey = null;
       if (masked) {
         if (buffered < off + 4) return;
@@ -365,6 +478,7 @@ function attachWS(socket, opts) {
         if (!fragParts) continue;
         fragParts.push(payload);
         fragLen += payload.length;
+        if (fragLen > WS_MAX_PAYLOAD) { closeConn(1009); return; }
         if (fin) {
           const full = fragParts.length === 1 ? fragParts[0] : Buffer.concat(fragParts, fragLen);
           const op = fragOpcode;
@@ -407,6 +521,25 @@ function attachWS(socket, opts) {
     send: (opcode, payload) => {
       if (closed) return false;
       return socket.write(makeFrame(opcode, payload, false));
+    },
+    // Write one unmasked frame from parts with a single allocation+copy:
+    // callers pass [headBuf, dataBuf, ...] instead of pre-concatenating a
+    // protocol frame and then concatenating the WS frame around it (that
+    // copied every payload twice). NOTE: raw sockets have no writev API,
+    // so one combined buffer is the floor here.
+    sendParts: (opcode, parts) => {
+      if (closed) return false;
+      let total = 0;
+      for (const p of parts) total += p.length;
+      const hlen = total < 126 ? 2 : total < 65536 ? 4 : 10;
+      const out = Buffer.allocUnsafe(hlen + total);
+      out[0] = 0x80 | (opcode & 0x0f);
+      if (hlen === 2) out[1] = total;
+      else if (hlen === 4) { out[1] = 126; out.writeUInt16BE(total, 2); }
+      else { out[1] = 127; out.writeBigUInt64BE(BigInt(total), 2); }
+      let off = hlen;
+      for (const part of parts) { part.copy(out, off); off += part.length; }
+      return socket.write(out);
     },
     sendMasked: (opcode, payload) => {
       if (closed) return false;
@@ -477,6 +610,9 @@ function handleWispConnection(socket) {
       const streamType = payload[5];
       const port = payload.readUInt16LE(6);
       const host = payload.toString('utf8', 8);
+      if (!validHost(host)) { sendClose(streamId, 0x03); return; }
+      const wispMaxStreams = maxStreamsPerConn();
+      if (wispMaxStreams > 0 && streams.size >= wispMaxStreams) { sendClose(streamId, 0x04); return; }
       if (streamType === 0x02) { // UDP stream
         const udp = dgram.createSocket('udp4');
         const st = { udp, udpTarget: null };
@@ -488,13 +624,16 @@ function handleWispConnection(socket) {
           p.writeUInt16LE(rinfo.port, 4);
           msg.copy(p, 6);
           stats.wisp.bytesOut += p.length;
-          ws.send(0x02, wispFrame(0x02, streamId, p));
+          const head = Buffer.allocUnsafe(5);
+          head[0] = 0x02; head.writeUInt32LE(streamId >>> 0, 1);
+          ws.sendParts(0x02, [head, p]);
         });
         udp.on('error', () => {});
         udp.bind(0, () => {
-          // resolve the CONNECT hostname for the first send
-          require('dns').lookup(host, (err, addr) => {
-            if (err) { sendClose(streamId, 0x03); return; }
+          // resolve the CONNECT hostname for the first send (cached +
+          // coalesced; policy-checked when HYDRA_DENY_PRIVATE is on)
+          lookupUdpTarget(host).then((addr) => {
+            if (!addr || (denyPrivateEnabled() && isDeniedIp(addr))) { sendClose(streamId, 0x03); return; }
             st.udpTarget = addr;
           });
         });
@@ -502,14 +641,16 @@ function handleWispConnection(socket) {
       }
       if (streamType !== 0x01) { sendClose(streamId, 0x03); return; }
       // TCP stream
-      const sock = net.connect({ port, host });
+      const sock = net.connect({ port, host, lookup: policyLookup });
       const st = { sock };
       streams.set(streamId, st);
       stats.wisp.streams++;
       sock.setNoDelay(true);
       sock.on('data', (d) => {
         stats.wisp.bytesOut += d.length;
-        const ok = ws.send(0x02, wispFrame(0x02, streamId, d));
+        const head = Buffer.allocUnsafe(5);
+        head[0] = 0x02; head.writeUInt32LE(streamId >>> 0, 1);
+        const ok = ws.sendParts(0x02, [head, d]);
         if (!ok) { st.paused = true; sock.pause(); }
       });
       sock.on('close', () => {
@@ -549,7 +690,12 @@ function handleWispConnection(socket) {
         if (data.length >= 6 && st.udpTarget) {
           const addr = intToIp(data.readUInt32LE(0));
           const rport = data.readUInt16LE(4);
-          try { st.udp.send(data.subarray(6), rport, addr); } catch (e) { /* ignore */ }
+          try {
+            const ipInt = data.readUInt32LE(0);
+            if (!(denyPrivateEnabled() && ipInt !== 0 && isDeniedIp(addr))) {
+              st.udp.send(data.subarray(6), rport, addr);
+            }
+          } catch (e) { /* ignore */ }
         }
       }
       return;
@@ -629,10 +775,14 @@ function handleHydraConnection(socket) {
   let congested = false;
 
   function send(type, sid, payload) {
-    return ws.send(0x02, hydraFrame(type, sid, payload || EMPTY));
+    const head = Buffer.allocUnsafe(5);
+    head[0] = type; head.writeUInt32LE(sid >>> 0, 1);
+    return payload && payload.length ? ws.sendParts(0x02, [head, payload]) : ws.sendParts(0x02, [head]);
   }
   function sendData(sid, data) {
-    return ws.send(0x02, hydraDataFrame(sid, data));
+    const head = Buffer.allocUnsafe(9);
+    head[0] = H.DATA; head.writeUInt32LE(sid >>> 0, 1); head.writeUInt32LE(data.length >>> 0, 5);
+    return ws.sendParts(0x02, [head, data]);
   }
   function ackStream(sid, n) {
     send(H.ACK, sid, (() => { const b = Buffer.allocUnsafe(4); b.writeUInt32LE(n >>> 0, 0); return b; })());
@@ -709,7 +859,7 @@ function handleHydraConnection(socket) {
   }
 
   function connectTcp(sid, st, port, host) {
-    const sock = net.connect({ port, host });
+    const sock = net.connect({ port, host, lookup: policyLookup });
     st.sock = sock;
     st.pending = st.pending || Buffer.alloc(0);
     sock.setNoDelay(true);
@@ -740,8 +890,8 @@ function handleHydraConnection(socket) {
     });
     udp.on('error', () => {});
     udp.bind(0, () => {
-      require('dns').lookup(host, (err, addr) => {
-        if (err) { send(H.DISCONNECT, sid, Buffer.from([0x04])); return; }
+      lookupUdpTarget(host).then((addr) => {
+        if (!addr || (denyPrivateEnabled() && isDeniedIp(addr))) { send(H.DISCONNECT, sid, Buffer.from([0x04])); return; }
         st.udpTarget = addr + ':' + port;
         sendReady(sid);
       });
@@ -766,6 +916,12 @@ function handleHydraConnection(socket) {
           const hlen = rest.readUInt16LE(4);
           if (rest.length < 6 + hlen) return;
           const host = rest.toString('utf8', 6, 6 + hlen);
+          const hydraMaxStreams = maxStreamsPerConn();
+          if (!validHost(host) || (hydraMaxStreams > 0 && streams.size >= hydraMaxStreams)) {
+            send(H.DISCONNECT, sid, Buffer.from([0x04]));
+            off += 5 + 6 + hlen;
+            continue;
+          }
           const st = { proto, prio, host, port, txCredits: HYDRA_INIT_CREDITS, rxUnacked: 0, parked: null, sockPaused: false };
           streams.set(sid, st);
           stats.hydra.streams++;
@@ -807,7 +963,8 @@ function handleHydraConnection(socket) {
                 if (ip === 0) {
                   if (target) { try { st.udp.send(data.subarray(6), parseInt(target[1], 10), target[0]); } catch (e) { /* ignore */ } }
                 } else {
-                  try { st.udp.send(data.subarray(6), rport, intToIp(ip)); } catch (e) { /* ignore */ }
+                  const dstIp = intToIp(ip);
+                  try { if (!(denyPrivateEnabled() && isDeniedIp(dstIp))) st.udp.send(data.subarray(6), rport, dstIp); } catch (e) { /* ignore */ }
                 }
               }
             } else {
@@ -960,8 +1117,8 @@ function handleTunnel(req, socket, head, sid, encodedTarget) {
   stats.ws.tunnels++;
 
   const sock = secure
-    ? tls.connect({ host, port, servername: host })
-    : net.connect({ host, port });
+    ? tls.connect({ host, port, servername: host, lookup: policyLookup })
+    : net.connect({ host, port, lookup: policyLookup });
 
   const fail = () => {
     try {
@@ -1016,7 +1173,7 @@ function handleTunnel(req, socket, head, sid, encodedTarget) {
     attachWS(sock, {
       onMessage: (op, payload) => {
         stats.ws.bytesOut += payload.length;
-        socket.write(makeFrame(op, payload, false)); // server->browser: unmasked
+        clientWS.sendParts(op, [payload]); // server->browser: unmasked writev
       },
       onClose: () => { try { socket.destroy(); } catch (e) { /* ignore */ } },
     });
@@ -1342,7 +1499,7 @@ function proxyFetch(req, res, sid, targetStr) {
 
   req.on('data', (d) => { stats.http.bytesIn += d.length; });
 
-  const upReq = mod.request(target, { method: req.method, headers, agent });
+  const upReq = mod.request(target, { method: req.method, headers, agent, lookup: policyLookup });
   upReq.setTimeout(60000, () => { upReq.destroy(new Error('upstream timeout (60s)')); });
   upReq.on('error', (e) => {
     if (!res.headersSent) errorPage(res, 502, e.message, target.href);
@@ -1611,4 +1768,6 @@ module.exports = {
   extractTargetFromProxyURL, proxyPath, escapeHtml, rewriteRefreshHeader,
   errorPage, cssRewrite, rewriteAttrValue, rewriteSrcsetValue, htmlRewrite,
   VERSION, REQ_STRIP, RES_STRIP,
+  // destination policy / admission helpers (shared with the Bun edge)
+  isDeniedIp, validHost, denyPrivateEnabled, maxStreamsPerConn, policyLookup, lookupUdpTarget, keyEquals,
 };

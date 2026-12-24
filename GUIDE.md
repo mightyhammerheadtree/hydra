@@ -268,7 +268,14 @@ Two separate concerns:
    front — the protocol doesn't care what transport carries the WebSocket.
 
 2. **"People can use/tamper with my server"** — that is what `--auth` is
-   for. Without it, any scanner that finds your port has an open proxy
+   for.
+   For *public* servers also enable the destination guard
+   (`--deny-private` on the Rust core, `HYDRA_DENY_PRIVATE=1` on the
+   Node/Bun edge): it refuses client-requested connections to
+   loopback/private/link-local/metadata addresses, so the open proxy
+   above cannot be used to hit your own LAN or cloud metadata endpoint.
+   And `--max-streams-per-conn` / `HYDRA_MAX_STREAMS_PER_CONN` caps how
+   many streams one client connection may open (default 1024). Without it, any scanner that finds your port has an open proxy
    (same as an unauthenticated wisp server). With it:
 
    ```bash

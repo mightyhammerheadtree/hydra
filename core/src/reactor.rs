@@ -7,9 +7,10 @@ use crate::session::Sessions;
 use crate::tls::{TlsApi, TlsStream};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +21,12 @@ pub const READ_CHUNK: usize = 1 << 16;
 pub const MAX_FRAME: u64 = 1 << 20;
 pub const MIGRATION_GRACE: Duration = Duration::from_secs(30);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Opt-in SSRF guard (set by --deny-private in main.rs; consulted by the
+/// DNS/connect workers after resolution and by the per-frame UDP paths).
+/// Off by default for compatibility (loopback/LAN targets are a legitimate
+/// Hydra use); strongly recommended for publicly reachable servers.
+pub static DENY_PRIVATE: AtomicBool = AtomicBool::new(false);
 
 // ---------------------------------------------------------------------------
 // stats (reactor thread only)
@@ -103,6 +110,7 @@ pub struct HydraStream {
     pub udp: Option<usize>,
     pub tx_credits: u32,
     pub rx_unacked: u32,
+    pub lane_bytes: u32, // bytes currently queued in this stream's priority lane
     pub host: String,
     pub port: u16,
     pub pending: Vec<u8>, // client data that arrived while connecting
@@ -325,6 +333,7 @@ pub struct Reactor {
     pub stats: Stats,
     pub tls: Option<TlsApi>,
     pub auth_key: Option<String>, // when set, ?key=SECRET gates /hydra /wisp /api/session and /f/
+    pub max_streams_per_conn: usize, // 0 = unlimited (default 1024)
     pub assets_html: Vec<u8>,
     pub assets_inject: Vec<u8>,
     pub pending_fetch: HashMap<(usize, u32), HttpFetch>,
@@ -377,6 +386,7 @@ impl Reactor {
             stats: Stats { started: Instant::now(), ..Default::default() },
             tls,
             auth_key: None,
+            max_streams_per_conn: 1024,
             assets_html,
             assets_inject,
             pending_fetch: HashMap::new(),
@@ -747,14 +757,13 @@ impl Reactor {
                 Ok(n) => {
                     total += n;
                     conn.rb.extend_from_slice(&buf[..n]);
-                    conn.last = Instant::now();
                     if conn.rb.len() > 8 * READ_CHUNK {
                         break; // let the consumer catch up
                     }
-                    // TLS may hold more decrypted records: keep reading
-                    if matches!(&conn.sock, Sock::Tls(_)) {
-                        want_more = true;
-                    }
+                    // Keep reading until WouldBlock: one epoll wakeup should
+                    // drain the socket (TLS records may also remain buffered
+                    // inside OpenSSL), instead of one 64 KiB read per event.
+                    want_more = true;
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
@@ -764,6 +773,12 @@ impl Reactor {
                     dead = true;
                     break;
                 }
+            }
+        }
+        if total > 0 {
+            // Touch `last` once per do_read batch, not per read chunk.
+            if let Some(conn) = self.conns[idx].as_mut() {
+                conn.last = Instant::now();
             }
         }
         if dead {
@@ -839,8 +854,6 @@ impl Reactor {
     }
 
     fn drain_results(&mut self) {
-        eprintln!("T={} drain_results", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
         let batch: Vec<ThreadResult> = {
             let mut r = self.results.lock().unwrap();
             std::mem::take(&mut *r)
@@ -1138,8 +1151,6 @@ impl WriteSlice for Sock {
 
 // run a DNS/connect job on a worker thread
 fn run_job(purpose: Purpose) -> ThreadResult {
-    eprintln!("T={} run_job start", std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
     // extract host/port without consuming the purpose on the failure path
     let (host, port, resolve_only) = match &purpose {
         Purpose::HydraTcp { host, port, .. }
@@ -1154,11 +1165,17 @@ fn run_job(purpose: Purpose) -> ThreadResult {
         // UDP streams resolve the CONNECT host (with its real port) and then
         // bind a local socket; datagrams can still override the target per frame
         return match resolve_one(&host, port) {
+            Some(addr) if DENY_PRIVATE.load(Ordering::Relaxed) && dst_denied(&addr) => {
+                ThreadResult::Failed { purpose, reason: 4 }
+            }
             Some(addr) => ThreadResult::Resolved { purpose, addr },
             None => ThreadResult::Failed { purpose, reason: 4 },
         };
     }
     match resolve_one(&host, port) {
+        Some(addr) if DENY_PRIVATE.load(Ordering::Relaxed) && dst_denied(&addr) => {
+            ThreadResult::Failed { purpose, reason: 4 }
+        }
         Some(addr) => match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
@@ -1172,15 +1189,51 @@ fn run_job(purpose: Purpose) -> ThreadResult {
     }
 }
 
+/// True for addresses a public server should never dial on a client's
+/// behalf: loopback, private/RFC1918, CGNAT, link-local (including the
+/// cloud-metadata address 169.254.169.254), benchmarking, multicast/
+/// reserved, unspecified, IPv6 ULA/link-local/multicast, and IPv4-mapped
+/// forms that hide a blocked IPv4 address. Only consulted when the
+/// operator passed --deny-private.
+pub fn dst_denied(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 0
+                || o[0] == 10
+                || o[0] == 127
+                || o[0] >= 224
+                || (o[0] == 100 && (o[1] & 0xC0) == 0x40)
+                || (o[0] == 169 && o[1] == 254)
+                || (o[0] == 172 && (o[1] & 0xF0) == 16)
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return dst_denied(&SocketAddr::new(IpAddr::V4(v4), addr.port()));
+            }
+            let s = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (s[0] & 0xFFC0) == 0xFE80
+                || (s[0] & 0xFE00) == 0xFC00
+                || (s[0] & 0xFF00) == 0xFF00
+        }
+    }
+}
+
 fn resolve_one(host: &str, port: u16) -> Option<SocketAddr> {
-    eprintln!("T={} resolve_one {}:{}", std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0), host, port);
+    // One lookup, collected once (the old code resolved a second time when
+    // no IPv4 answer was present). Prefer IPv4 like before; otherwise take
+    // the first answer (e.g. IPv6-only hosts).
     let addr_str = format!("{}:{}", host, port);
-    addr_str
-        .to_socket_addrs()
-        .ok()?
+    let addrs: Vec<SocketAddr> = addr_str.to_socket_addrs().ok()?.collect();
+    addrs
+        .iter()
         .find(|a| a.is_ipv4())
-        .or_else(|| addr_str.to_socket_addrs().ok()?.next())
+        .copied()
+        .or_else(|| addrs.into_iter().next())
 }
 
 // imports used by http.rs / proto.rs impls

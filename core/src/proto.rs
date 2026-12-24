@@ -36,7 +36,8 @@
 
 use crate::reactor::*;
 use crate::sys::{EPOLLIN, EPOLLOUT};
-use crate::ws::{self, OP_BINARY, OP_CLOSE, OP_CONT, OP_PING, OP_PONG, OP_TEXT};
+use crate::ws::{self, MAX_PAYLOAD, OP_BINARY, OP_CLOSE, OP_CONT, OP_PING, OP_PONG, OP_TEXT};
+use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -61,14 +62,29 @@ const MAX_LANE_BYTES: usize = 4 * 1024 * 1024;
 
 static RNG: AtomicU64 = AtomicU64::new(0);
 
+/// Fill from the OS CSPRNG (/dev/urandom). The MIGRATE token adopts parked
+/// streams on a new socket, so it is a bearer credential and must be
+/// unguessable — a time-seeded xorshift is not.
+fn fill_random(buf: &mut [u8]) -> bool {
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        return f.read_exact(buf).is_ok();
+    }
+    false
+}
+
 fn rand_u64() -> u64 {
     let mut seed = RNG.load(Ordering::Relaxed);
     if seed == 0 {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x9e3779b97f4a7c15);
-        seed = t ^ (&t as *const u64 as u64);
+        let mut b = [0u8; 8];
+        if fill_random(&mut b) {
+            seed = u64::from_le_bytes(b);
+        } else {
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9e3779b97f4a7c15);
+            seed = t ^ (&t as *const u64 as u64);
+        }
     }
     // xorshift64*
     seed ^= seed >> 12;
@@ -79,12 +95,22 @@ fn rand_u64() -> u64 {
 }
 
 pub fn rand_token() -> [u8; 16] {
+    let mut t = [0u8; 16];
+    if fill_random(&mut t) {
+        return t;
+    }
     let a = rand_u64().to_le_bytes();
     let b = rand_u64().to_le_bytes();
-    let mut t = [0u8; 16];
     t[..8].copy_from_slice(&a);
     t[8..].copy_from_slice(&b);
     t
+}
+
+/// Destination host sanity for CONNECT frames: non-empty, <=255 bytes, no
+/// controls/space/DEL (keeps CR/LF and friends out of DNS, SNI and any
+/// request line built from the host).
+pub fn valid_host(h: &str) -> bool {
+    !h.is_empty() && h.len() <= 255 && h.bytes().all(|b| b > b' ' && b != 0x7f)
 }
 
 fn le32(b: &[u8]) -> u32 {
@@ -192,12 +218,21 @@ impl Reactor {
     /// Parse complete WS frames off a client conn's read buffer and dispatch
     /// them per protocol. Handles ping/pong/close and fragmentation.
     pub fn parse_ws_client(&mut self, idx: usize, proto: Proto) {
+        // Bytes of rb consumed by complete frames in this batch. Drained
+        // once at the end (per-frame drain(..) memmoves the remainder of
+        // the buffer on every frame — O(n^2) on batched input).
+        let mut consumed = 0usize;
         loop {
             // upstream backpressure: stop reading until the sink drains
             if proto == Proto::Tunnel {
                 if let Some(up) = self.tunnel_peer(idx) {
                     if let Some(c) = self.conns.get(up).and_then(|c| c.as_ref()) {
                         if c.wb.len() > PAUSE_WB {
+                            if consumed > 0 {
+                                if let Some(conn) = self.conns[idx].as_mut() {
+                                    conn.rb.drain(..consumed.min(conn.rb.len()));
+                                }
+                            }
                             self.pause_reads(idx);
                             return;
                         }
@@ -206,7 +241,11 @@ impl Reactor {
             }
             let parsed = {
                 let Some(conn) = self.conns[idx].as_ref() else { return };
-                ws::try_parse(&conn.rb)
+                if consumed >= conn.rb.len() {
+                    None
+                } else {
+                    ws::try_parse(&conn.rb[consumed..])
+                }
             };
             let Some((frame, total)) = parsed else { break };
             if total == 0 {
@@ -214,11 +253,7 @@ impl Reactor {
                 self.drop_conn(idx);
                 return;
             }
-            {
-                let Some(conn) = self.conns[idx].as_mut() else { return };
-                conn.rb.drain(..total);
-                conn.last = Instant::now();
-            }
+            consumed += total;
             match frame.opcode {
                 OP_PING => {
                     self.send_ws_frame(idx, OP_PONG, &frame.payload);
@@ -249,6 +284,19 @@ impl Reactor {
                         self.deliver_client_message(idx, proto, OP_CONT, frame.payload);
                         continue;
                     }
+                    let frag_len = {
+                        let Some(conn) = self.conns[idx].as_ref() else { return };
+                        match &conn.kind {
+                            Kind::ClientHydra(hs) => hs.frag.as_ref().map(|(_, b)| b.len()).unwrap_or(0),
+                            Kind::ClientWisp(ws) => ws.frag.as_ref().map(|(_, b)| b.len()).unwrap_or(0),
+                            _ => 0,
+                        }
+                    };
+                    if frag_len + frame.payload.len() > MAX_PAYLOAD as usize {
+                        // reassembled-message cap (same bound as one frame)
+                        self.drop_conn(idx);
+                        return;
+                    }
                     let done = {
                         let Some(conn) = self.conns[idx].as_mut() else { return };
                         let frag = match &mut conn.kind {
@@ -278,9 +326,13 @@ impl Reactor {
                 return;
             }
         }
-        // drain again if more arrived
-        if self.conns[idx].is_some() && !matches!(proto, Proto::Tunnel) {
-            // (do_read caps rb; nothing more to do here)
+        // Drain the parsed prefix once for the whole batch.
+        if consumed > 0 {
+            if let Some(conn) = self.conns[idx].as_mut() {
+                let n = consumed.min(conn.rb.len());
+                conn.rb.drain(..n);
+                conn.last = Instant::now();
+            }
         }
     }
 
@@ -449,12 +501,27 @@ impl Reactor {
         }
     }
 
+    /// True when this client already holds --max-streams-per-conn streams
+    /// (0 = unlimited). Bounds fds/memory an established connection can pin.
+    fn streams_full(&self, idx: usize) -> bool {
+        if self.max_streams_per_conn == 0 {
+            return false;
+        }
+        let Some(conn) = self.conns.get(idx).and_then(|c| c.as_ref()) else { return false };
+        match &conn.kind {
+            Kind::ClientHydra(hs) => hs.streams.len() >= self.max_streams_per_conn,
+            Kind::ClientWisp(ws) => ws.streams.len() >= self.max_streams_per_conn,
+            _ => false,
+        }
+    }
+
     fn hydra_connect(&mut self, idx: usize, sid: u32, proto: u8, prio: u8, port: u16, host: String) {
-        eprintln!("T={} hydra_connect sid={} {}:{}{}", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
-            sid, host, port, if proto == 2 { " (udp)" } else { "" });
         if proto != 1 && proto != 2 {
             send_hydra(self, idx, H_DISCONNECT, sid, &[0x03]);
+            return;
+        }
+        if !valid_host(&host) || self.streams_full(idx) {
+            send_hydra(self, idx, H_DISCONNECT, sid, &[0x04]);
             return;
         }
         let gen = self.conns[idx].as_ref().map(|c| c.gen).unwrap_or(0);
@@ -465,6 +532,7 @@ impl Reactor {
             udp: None,
             tx_credits: INIT_CREDITS,
             rx_unacked: 0, // reused as: client->server bytes awaiting flush ACK
+            lane_bytes: 0,
             host: host.clone(),
             port,
             pending: Vec::new(),
@@ -532,7 +600,9 @@ impl Reactor {
                     Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip.to_be_bytes())), port))
                 };
                 if let Some(addr) = dst {
-                    self.send_udp(u, &data[6..], addr);
+                    if !(DENY_PRIVATE.load(Ordering::Relaxed) && dst_denied(&addr)) {
+                        self.send_udp(u, &data[6..], addr);
+                    }
                 }
             }
         }
@@ -622,6 +692,7 @@ impl Reactor {
                                     udp: st.udp,
                                     tx_credits: st.tx_credits,
                                     rx_unacked: 0,
+                                    lane_bytes: 0,
                                     host: st.host.clone(),
                                     port: st.port,
                                     pending: Vec::new(),
@@ -696,11 +767,7 @@ impl Reactor {
                 match &cl.kind {
                     Kind::ClientHydra(hs) => match hs.streams.get(&sid) {
                         Some(st) => {
-                            let q: usize = hs.lanes[st.prio as usize]
-                                .iter()
-                                .filter(|it| it.sid == sid)
-                                .map(|it| it.data.len())
-                                .sum();
+                            let q = st.lane_bytes as usize;
                             if q > MAX_LANE_BYTES {
                                 // lane cap: park the upstream until ACKs drain the lanes
                                 self.pause_reads(u);
@@ -726,27 +793,23 @@ impl Reactor {
             {
                 let Some(cl) = self.conns.get_mut(owner).and_then(|c| c.as_mut()) else { return };
                 if let Kind::ClientHydra(hs) = &mut cl.kind {
+                    let dlen = data.len() as u32;
                     hs.lanes[prio as usize].push_back(LaneItem { sid, data, prio });
+                    if let Some(st) = hs.streams.get_mut(&sid) {
+                        st.lane_bytes = st.lane_bytes.saturating_add(dlen);
+                    }
                 }
             }
         }
     }
 
-    /// Lane bytes queued for a stream (0 if gone).
+    /// Lane bytes queued for a stream (0 if gone). O(1): the counter lives
+    /// on the stream (incremented on enqueue, decremented as pump_lanes
+    /// sends) instead of rescanning the lane queues on every chunk.
     fn lane_bytes(&self, owner: usize, sid: u32) -> usize {
         let Some(cl) = self.conns.get(owner).and_then(|c| c.as_ref()) else { return 0 };
         match &cl.kind {
-            Kind::ClientHydra(hs) => hs
-                .streams
-                .get(&sid)
-                .map(|st| {
-                    hs.lanes[st.prio as usize]
-                        .iter()
-                        .filter(|it| it.sid == sid)
-                        .map(|it| it.data.len())
-                        .sum()
-                })
-                .unwrap_or(0),
+            Kind::ClientHydra(hs) => hs.streams.get(&sid).map(|st| st.lane_bytes as usize).unwrap_or(0),
             _ => 0,
         }
     }
@@ -813,6 +876,7 @@ impl Reactor {
                         if let Some(st) = hs.streams.get_mut(&sid) {
                             // credits are spent as bytes LEAVE toward the client
                             st.tx_credits -= allowed as u32;
+                            st.lane_bytes = st.lane_bytes.saturating_sub(allowed as u32);
                         }
                     }
                 }
@@ -858,6 +922,10 @@ impl Reactor {
                 let stream_type = payload[5];
                 let port = le16(&payload[6..8]);
                 let host = String::from_utf8_lossy(&payload[8..]).into_owned();
+                if !valid_host(&host) || self.streams_full(idx) {
+                    send_wisp(self, idx, 0x04, sid, &[0x03]);
+                    return;
+                }
                 let gen = self.conns[idx].as_ref().map(|c| c.gen).unwrap_or(0);
                 if stream_type == 0x02 {
                     // UDP stream
@@ -935,7 +1003,9 @@ impl Reactor {
                             Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip.to_be_bytes())), port))
                         };
                         if let Some(addr) = dst {
-                            self.send_udp(u, &data[6..], addr);
+                            if !(DENY_PRIVATE.load(Ordering::Relaxed) && dst_denied(&addr)) {
+                                self.send_udp(u, &data[6..], addr);
+                            }
                         }
                     }
                 }
@@ -966,8 +1036,6 @@ impl Reactor {
 
     pub fn on_upstream_tcp_readable(&mut self, u: usize) {
         let (_n, eof) = self.do_read(u);
-        eprintln!("T={} uptcp u={} n={} eof={}", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0), u, _n, eof);
         if self.conns.get(u).and_then(|c| c.as_ref()).is_none() {
             return;
         }
@@ -1090,10 +1158,22 @@ impl Reactor {
             let take = rb_len.min(READ_CHUNK);
             let data: Vec<u8> = {
                 let Some(up) = self.conns.get_mut(u).and_then(|c| c.as_mut()) else { return };
-                up.rb.drain(..take).collect()
+                if take == up.rb.len() {
+                    // whole-buffer handoff (like hydra_pump_upstream)
+                    std::mem::take(&mut up.rb)
+                } else {
+                    up.rb.drain(..take).collect()
+                }
             };
             self.stats.bytes_out += data.len() as u64;
-            send_wisp(self, o, 0x02, sid, &data);
+            // One copy: WS header + wisp header are written straight into
+            // the socket write buffer (the old path copied the payload
+            // three times: drain -> wisp msg -> ws frame).
+            let start = self.begin_ws_binary(o);
+            self.queue_write(o, &[0x02]);
+            self.queue_write(o, &sid.to_le_bytes());
+            self.queue_write(o, &data);
+            self.finish_ws_binary(o, start);
             self.try_flush(o);
         }
     }
@@ -1137,7 +1217,11 @@ impl Reactor {
                         match &mut conn.kind {
                             Kind::ClientHydra(hs) => {
                                 if hs.streams.contains_key(&sid) {
+                                    let mlen = msg.len() as u32;
                                     hs.lanes[prio as usize].push_back(LaneItem { sid, data: msg, prio });
+                                    if let Some(st) = hs.streams.get_mut(&sid) {
+                                        st.lane_bytes = st.lane_bytes.saturating_add(mlen);
+                                    }
                                     true
                                 } else {
                                     false
@@ -1500,8 +1584,6 @@ impl Reactor {
     // -----------------------------------------------------------------------
 
     pub fn on_worker_connected(&mut self, purpose: Purpose, stream: std::net::TcpStream) {
-        eprintln!("T={} on_worker_connected", std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0));
         match purpose {
             Purpose::HydraTcp { owner, gen, sid, .. } => {
                 let client_ok = self

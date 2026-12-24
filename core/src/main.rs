@@ -57,6 +57,13 @@ OPTIONS:
   -w, --workers <N>    DNS/connect worker threads (default 4)
       --assets <DIR>   load hydra.html / inject.js from DIR (default: next to
                        the executable, falling back to the embedded copies)
+      --auth <SECRET>  require ?key=<SECRET> on /hydra, /wisp, /api/session, /f/
+      --deny-private   refuse outbound connections to loopback/private/
+                       link-local/CGNAT/multicast/reserved destinations
+                       (SSRF guard; recommended for public servers)
+  --max-streams-per-conn <N>
+                       max concurrent streams per client connection
+                       (default 1024, 0 = unlimited)
   -h, --help           this help
   -V, --version        print the version",
         VERSION
@@ -151,6 +158,7 @@ fn main() {
         workers: 4,
         assets_dir: None,
     };
+    let mut max_streams: usize = 1024;
     let mut it = std::env::args().skip(1);
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -179,6 +187,14 @@ fn main() {
                 AUTH.0.store(true, Ordering::Relaxed);
                 if let Some(k) = it.next() {
                     AUTH.1.lock().unwrap().replace(k);
+                }
+            }
+            "--deny-private" => {
+                reactor::DENY_PRIVATE.store(true, Ordering::Relaxed);
+            }
+            "--max-streams-per-conn" => {
+                if let Some(n) = it.next().and_then(|s| s.parse::<usize>().ok()) {
+                    max_streams = n;
                 }
             }
             "-h" | "--help" => {
@@ -244,6 +260,8 @@ fn main() {
     println!("  WISP   :  ws://{}:{}/wisp    (WISP v1 compat: wisp/epoxy/libcurl.js)", lan, args.ports[0]);
     println!("  TLS    :  {}", if tls.is_some() { "system OpenSSL (https upstreams enabled)" } else { "not available (https upstreams disabled)" });
     println!("  auth   :  {}", if auth.is_some() { "ENABLED (?key=... gates /hydra /wisp /api/session /f/)" } else { "disabled (run with --auth <secret> to lock the server down)" });
+    println!("  deny   :  {}", if reactor::DENY_PRIVATE.load(Ordering::Relaxed) { "private/loopback/link-local destinations refused (--deny-private)" } else { "off (loopback/LAN targets allowed; enable --deny-private for public servers)" });
+    println!("  streams:  max {} per connection", if max_streams == 0 { "unlimited".to_string() } else { max_streams.to_string() });
   println!("  workers:  {}", args.workers);
     println!("  embed  :  frontend {} bytes, rewriter {} bytes", html.len(), inject.len());
     println!();
@@ -260,6 +278,7 @@ fn main() {
         }
     };
     reactor.auth_key = auth;
+    reactor.max_streams_per_conn = max_streams;
     reactor.spawn_workers(args.workers);
     if let Err(e) = reactor.run() {
         eprintln!("reactor error: {}", e);
