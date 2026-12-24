@@ -2,9 +2,9 @@ node_modules/
 npm-debug.log*
 yarn-error.log*
 
-# WTWS runtime secrets — never commit the server private key or cert
-wtws-key.pem
-wtws-cert.pem
+# wtwisp runtime secrets — never commit the server private key or cert
+wtwisp-key.pem
+wtwisp-cert.pem
 
 # Editor / OS cruft
 .DS_Store

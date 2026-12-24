@@ -1,15 +1,20 @@
 #!/usr/bin/env node
-// WTWS server — WebTransport (TCP + UDP) relay with a demo page.
+// wtwisp server — WISP v2.1 (TCP + UDP) carried over WebTransport, plus a demo page.
+// The protocol on the wire is exactly WISP v2; a stock WISP v2+ client
+// (or a v1 client, via server fallback) interoperates at the packet layer.
 //
-//   node wtws/server.ts [--host 0.0.0.0] [--port 4433] [--token SECRET]
-//                       [--deny-private] [--no-demo]
-//                       [--key-file wtws-key.pem] [--cert-file wtws-cert.pem]
+//   node wtwisp/server.ts [--host 0.0.0.0] [--port 4433] [--password SECRET]
+//                         [--user NAME] [--pubkeys <b64-32byte[,…]>]
+//                         [--auth-optional] [--motd TEXT] [--no-udp]
+//                         [--deny-private] [--no-demo]
+//                         [--key-file wtwisp-key.pem] [--cert-file wtwisp-cert.pem]
+//   Password/pubkey auth use the spec INFO extensions (0x02/0x03).
 //
-// Zero required flags: `node wtws/server.ts` (or `npm start`) generates a
+// Zero required flags: `node wtwisp/server.ts` (or `npm start`) generates a
 // persisted self-signed cert, serves the demo page on the same port
 // (TCP; the tunnel itself is UDP on the same number), and prints the URL
 // to open. The browser client auto-fetches the cert pin from
-// /wtws-hash.txt when served from the same origin, so the demo works
+// /wtwisp-hash.txt when served from the same origin, so the demo works
 // with no copy-paste.
 //
 // The WebTransport stack ships as a prebuilt native addon
@@ -20,7 +25,8 @@ import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadOrCreateCert, type LoadedCert } from './cert.ts';
-import { handleWtSession, type WtAddon, type WtConfig } from './session.ts';
+import { handleWtSession, type WtAddon, type WispConfig } from './session.ts';
+import { describeReachability } from './reach.ts';
 
 const CLIENT_DIR = fileURLToPath(new URL('./client/', import.meta.url));
 
@@ -56,25 +62,25 @@ export function startDemoHttp(opts: {
   port?: number;
   hashB64?: string;
   wtPort?: number;
-  token?: string;
+  password?: string;
 } = {}): Promise<http.Server> {
-  const { host = '127.0.0.1', port = 8080, hashB64 = '', wtPort = 4433, token = '' } = opts;
-  const injectToken = token && isLoopbackHost(host);
+  const { host = '127.0.0.1', port = 8080, hashB64 = '', wtPort = 4433, password = '' } = opts;
+  const injectPassword = password && isLoopbackHost(host);
   const server = http.createServer((req, res) => {
     try {
       const path = new URL(req.url || '/', 'http://localhost').pathname;
       if (path === '/' || path === '/demo.html') {
         let html = readFileSync(CLIENT_DIR + 'demo.html', 'utf8');
         html = html
-          .replaceAll('__WTWS_CERT_HASH_B64__', hashB64)
-          .replaceAll('__WTWS_PORT__', String(wtPort))
-          .replaceAll('__WTWS_TOKEN__', injectToken ? token : '');
+          .replaceAll('__WTWISP_CERT_HASH_B64__', hashB64)
+          .replaceAll('__WTWISP_PORT__', String(wtPort))
+          .replaceAll('__WTWISP_PASSWORD__', injectPassword ? password : '');
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(html);
-      } else if (path === '/wtws.js') {
+      } else if (path === '/wtwisp.js') {
         res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
-        res.end(readFileSync(CLIENT_DIR + 'wtws.js'));
-      } else if (path === '/wtws-hash.txt') {
+        res.end(readFileSync(CLIENT_DIR + 'wtwisp.js'));
+      } else if (path === '/wtwisp-hash.txt') {
         // Public by design (a pin is not a secret) — CORS lets cross-origin
         // pages auto-discover it for zero-config client setup.
         res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'access-control-allow-origin': '*' });
@@ -101,11 +107,10 @@ export function startDemoHttp(opts: {
 export async function startWtServer(opts: {
   host?: string;
   port?: number;
-  token?: string;
-  denyPrivate?: boolean;
   cert: LoadedCert;
+  cfg?: WispConfig;
 }): Promise<{ close(): Promise<void> }> {
-  const { host, port, token, denyPrivate, cert } = opts;
+  const { host, port, cert, cfg } = opts;
   const wrapErr = (e: unknown): Error => {
     const msg = String((e as Error)?.message || e);
     const hint = /GLIBC|Cannot find module|NODE_MODULE_VERSION|not loaded|native addon/i.test(msg)
@@ -122,14 +127,13 @@ export async function startWtServer(opts: {
     throw wrapErr(e);
   }
   try {
-    const cfg: WtConfig = { token, denyPrivate };
     return await wt.createServer({
       host,
       port,
       tls: { certPem: cert.certPem, keyPem: cert.keyPem },
       onSession: (session) => {
-        handleWtSession(session, cfg).catch((e: unknown) => {
-          console.error('[wtws] session error:', (e as Error)?.message || e);
+        handleWtSession(session, cfg || {}).catch((e: unknown) => {
+          console.error('[wtwisp] session error:', (e as Error)?.message || e);
         });
       },
     });
@@ -146,37 +150,55 @@ async function main(): Promise<void> {
   const demoHost = String(args['demo-host'] || host);
   const demoPort = Number(args['demo-port'] || port);
   const noDemo = args['no-demo'] === true;
-  const token = String(args.token || process.env.WTWS_TOKEN || '');
-  const denyPrivate = args['deny-private'] === true || process.env.WTWS_DENY_PRIVATE === '1';
-  const keyFile = String(args['key-file'] || 'wtws-key.pem');
-  const certFile = String(args['cert-file'] || 'wtws-cert.pem');
+  const password = String(args.password || args.token || process.env.WTWISP_PASSWORD || '');
+  const username = String(args.user || process.env.WTWISP_USER || 'wtwisp');
+  const authRequired = args['auth-optional'] !== true;
+  const pubkeys = String(args.pubkeys || '')
+    .split(',').map((s2) => s2.trim()).filter(Boolean)
+    .map((s2) => Buffer.from(s2, 'base64'))
+    .filter((b) => b.length === 32);
+  const cfg: WispConfig = {
+    denyPrivate: args['deny-private'] === true || process.env.WTWISP_DENY_PRIVATE === '1',
+    passwordAuth: password ? { username, password, required: authRequired } : null,
+    pubkeyAuth: pubkeys.length ? { keys: pubkeys, required: authRequired } : null,
+    motd: args.motd ? String(args.motd) : undefined,
+    allowUdp: args['no-udp'] !== true,
+  };
+  const keyFile = String(args['key-file'] || 'wtwisp-key.pem');
+  const certFile = String(args['cert-file'] || 'wtwisp-cert.pem');
 
   const cert = loadOrCreateCert({ keyFile, certFile });
 
   let wtServer: { close(): Promise<void> };
   try {
-    wtServer = await startWtServer({ host, port, token, denyPrivate, cert });
+    wtServer = await startWtServer({ host, port, cert, cfg });
   } catch (e) {
-    console.error('[wtws] ' + ((e as Error)?.message || e));
+    console.error('[wtwisp] ' + ((e as Error)?.message || e));
     process.exit(1);
   }
 
   let demoServer: http.Server | null = null;
   if (!noDemo) {
-    demoServer = await startDemoHttp({ host: demoHost, port: demoPort, hashB64: cert.hashB64, wtPort: port, token });
-    if (token && !isLoopbackHost(demoHost)) {
-      console.error('[wtws] WARNING: demo binds a non-loopback address; the token is NOT injected into the page. ' +
+    demoServer = await startDemoHttp({ host: demoHost, port: demoPort, hashB64: cert.hashB64, wtPort: port, password });
+    if (password && !isLoopbackHost(demoHost)) {
+      console.error('[wtwisp] WARNING: demo binds a non-loopback address; the password is NOT injected into the page. ' +
         'Type it manually, or bind the demo to 127.0.0.1 with --demo-host.');
     }
   }
 
   const localHost = isLoopbackHost(host) ? host : '127.0.0.1';
-  console.log('WTWS — TCP + UDP tunnel over WebTransport');
+  console.log('wtwisp — WISP v2.1 (TCP + UDP) over WebTransport');
   if (demoServer) console.log(`  Demo page : http://${localHost}:${demoPort}/`);
-  console.log(`  Tunnel    : https://${host}:${port}/wtws`);
-  console.log(`  Cert pin  : ${cert.hashB64}  (same-origin clients auto-fetch /wtws-hash.txt)`);
-  console.log(`  Auth      : ${token ? 'token required (in-band HELLO)' : 'open (no --token)'}`);
+  console.log(`  Tunnel    : https://${host}:${port}/wtwisp`);
+  console.log(`  Cert pin  : ${cert.hashB64}  (same-origin clients auto-fetch /wtwisp-hash.txt)`);
+  console.log(`  Auth      : ${password || pubkeys.length ? `INFO-extension auth (${password ? 'password' : ''}${password && pubkeys.length ? ' + ' : ''}${pubkeys.length ? 'pubkey' : ''}, required=${authRequired})` : 'open (no --password/--pubkeys)'}`);
   console.log('  Ctrl+C to stop');
+  // Best-effort WAN hints (never blocks or fails startup).
+  void describeReachability(port).then((reach) => {
+    for (const lan of reach.lan) console.log(`  LAN       : ${lan}:${port}`);
+    if (reach.publicIp) console.log(`  Public IP : ${reach.publicIp}:${port}  (direct-IP reachable if UDP/${port} is forwarded)`);
+    if (reach.mapped) console.log('  UPnP      : UDP port mapping created on your router');
+  }).catch(() => {});
 
   const shutdown = async (): Promise<void> => {
     try { await wtServer.close(); } catch { /* ignore */ }
@@ -194,5 +216,5 @@ const invokedAsScript = ((): boolean => {
 })();
 
 if (invokedAsScript) {
-  main().catch((e: unknown) => { console.error('[wtws]', (e as Error)?.message || e); process.exit(1); });
+  main().catch((e: unknown) => { console.error('[wtwisp]', (e as Error)?.message || e); process.exit(1); });
 }

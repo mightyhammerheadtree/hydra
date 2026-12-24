@@ -11,5 +11,5 @@
     "forceConsistentCasingInFileNames": true,
     "types": ["node"]
   },
-  "include": ["wtws/**/*.ts"]
+  "include": ["wtwisp/**/*.ts"]
 }
