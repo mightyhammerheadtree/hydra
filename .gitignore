@@ -1,14 +1,3 @@
 node_modules/
-npm-debug.log*
-yarn-error.log*
-
-# wtwisp runtime secrets — never commit the server private key or cert
-wtwisp-key.pem
-wtwisp-cert.pem
-
-# Editor / OS cruft
+*.pem
 .DS_Store
-Thumbs.db
-*.swp
-.env
-.env.local

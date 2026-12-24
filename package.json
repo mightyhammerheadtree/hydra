@@ -1,7 +1,7 @@
 {
-  "name": "wtwisp",
-  "version": "0.3.0",
-  "description": "WISP v2.1 over WebTransport \u2014 looks like a WISP WebSocket, functions like WISP, backed by one WebTransport session",
+  "name": "larpview",
+  "version": "0.1.0",
+  "description": "Minimal browser client for LarpCode \u2014 framework-free web UI over the LarpCode/opencode HTTP + SSE API",
   "homepage": "https://github.com/mightyhammerheadtree/hydra",
   "license": "MIT",
   "type": "module",
@@ -9,24 +9,19 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "start": "node wtwisp/server.ts",
-    "test": "node --test wtwisp/test/*.test.ts",
-    "typecheck": "tsc --noEmit",
-    "udp-echo": "node wtwisp/udp-echo.ts"
-  },
-  "dependencies": {
-    "@webtransport-bun/webtransport": "^0.3.0"
+    "start": "node server.ts",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "typescript": "^5.9.0"
   },
   "keywords": [
-    "webtransport",
-    "wisp",
-    "proxy",
-    "udp",
-    "tcp",
-    "websocket"
+    "larpcode",
+    "opencode",
+    "ai",
+    "coding-agent",
+    "client"
   ]
 }

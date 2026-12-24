@@ -1,0 +1,158 @@
+/* larpview — minimal dark UI. Layout: left bar (options strip + chat
+   history) and the main chat pane. No framework, one stylesheet. */
+:root {
+  --bg: #141518;
+  --panel: #1b1d21;
+  --panel2: #22242a;
+  --border: #2e3138;
+  --text: #e6e7ea;
+  --muted: #9aa0ab;
+  --accent: #5b8def;
+  --danger: #e5534b;
+  --warn: #d29922;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+button, select, input, textarea {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 10px;
+}
+button { cursor: pointer; }
+button:hover:not(:disabled) { border-color: var(--accent); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+input, textarea, select { width: 100%; }
+textarea { resize: vertical; }
+pre {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 12.5px;
+}
+code { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.5px; }
+.muted { color: var(--muted); }
+.spacer { flex: 1; }
+
+#app { display: grid; grid-template-columns: 280px 1fr; height: 100dvh; }
+
+/* ---- left bar ---- */
+#sidebar {
+  display: flex; flex-direction: column;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  min-height: 0;
+}
+#side-top {
+  padding: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.brand { font-weight: 700; letter-spacing: .02em; margin-bottom: 8px; }
+.side-actions { display: flex; gap: 6px; }
+.side-actions button { flex: 1; }
+#conn-state { padding: 4px 10px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--border); }
+#conn-state.connected { color: #7fb069; }
+#conn-state.error { color: var(--danger); }
+#history { flex: 1; overflow-y: auto; padding: 6px; }
+.history-item {
+  display: flex; align-items: center; gap: 6px;
+  padding: 6px 8px; border-radius: 6px; cursor: pointer;
+}
+.history-item:hover { background: var(--panel2); }
+.history-item.active { background: var(--panel2); outline: 1px solid var(--border); }
+.history-item .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--border); flex: none; }
+.history-item.running .dot { background: var(--warn); }
+.history-item .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.history-item .when { font-size: 11px; color: var(--muted); flex: none; }
+.history-item .mini { padding: 0 5px; font-size: 12px; visibility: hidden; }
+.history-item:hover .mini { visibility: visible; }
+#side-foot { padding: 6px 10px; font-size: 11.5px; color: var(--muted); border-top: 1px solid var(--border); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---- main chat ---- */
+#main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+#session-bar {
+  display: flex; align-items: center; gap: 8px;
+  padding: 8px 12px; border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+#session-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#session-bar select { width: auto; max-width: 220px; }
+#messages { flex: 1; overflow-y: auto; padding: 16px clamp(12px, 4vw, 64px); }
+#older-wrap { text-align: center; padding: 4px; }
+.msg { margin: 0 0 16px; max-width: 860px; }
+.msg.user { margin-left: auto; }
+.msg.user .bubble {
+  background: var(--panel2); border: 1px solid var(--border);
+  border-radius: 10px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word;
+}
+.msg .who { font-size: 11.5px; color: var(--muted); margin-bottom: 2px; }
+.msg.assistant .body { white-space: normal; word-break: break-word; }
+.msg.assistant .body p { margin: .45em 0; }
+.msg.assistant .body pre { margin: .5em 0; }
+.msg.assistant .body code { background: var(--panel2); padding: 1px 4px; border-radius: 4px; }
+.msg.assistant .body pre code { background: none; padding: 0; }
+.msg.assistant .body ul, .msg.assistant .body ol { margin: .4em 0; padding-left: 1.4em; }
+.msg details { margin: .4em 0; border: 1px solid var(--border); border-radius: 6px; padding: 4px 10px; background: var(--panel); }
+.msg details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.msg .tool-name { color: var(--text); font-weight: 600; }
+.msg .tool-status { font-size: 11px; color: var(--warn); }
+.msg .tool-status.completed { color: #7fb069; }
+.msg .tool-status.error { color: var(--danger); }
+.msg.sys { text-align: center; color: var(--muted); font-size: 12.5px; }
+.msg .files { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+.msg .file-chip { font-size: 12px; border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; color: var(--muted); }
+.msg .meta { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.empty-state { color: var(--muted); text-align: center; margin-top: 18vh; }
+
+/* ---- permissions ---- */
+#permissions { padding: 0 clamp(12px, 4vw, 64px); }
+.perm-card { border: 1px solid var(--warn); border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; background: var(--panel); }
+.perm-card .row-btns { margin-top: 8px; }
+
+/* ---- composer ---- */
+#composer {
+  display: flex; gap: 8px; align-items: flex-end;
+  padding: 10px 12px; border-top: 1px solid var(--border); background: var(--panel);
+}
+#composer textarea { flex: 1; }
+#attachments { display: flex; gap: 6px; flex-wrap: wrap; padding: 0 12px 8px; background: var(--panel); }
+#attachments:empty { display: none; }
+#attachments .file-chip { font-size: 12px; border: 1px solid var(--border); border-radius: 999px; padding: 1px 8px; color: var(--muted); }
+
+/* ---- dialogs ---- */
+dialog {
+  background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: 10px;
+  width: min(560px, 92vw); padding: 18px 20px;
+}
+dialog::backdrop { background: rgba(0,0,0,.55); }
+dialog h3 { margin-top: 0; }
+dialog label { display: block; margin: 10px 0; font-size: 13px; color: var(--muted); }
+dialog label input { margin-top: 4px; }
+.row-btns { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; align-items: center; }
+#settings-status { min-height: 1.2em; font-size: 12.5px; color: var(--muted); }
+#settings-status.error { color: var(--danger); }
+#settings-status.ok { color: #7fb069; }
+#larp-output:empty { display: none; }
+#command-list { max-height: 50vh; overflow-y: auto; }
+.command-item { padding: 6px 8px; border-radius: 6px; cursor: pointer; }
+.command-item:hover { background: var(--panel2); }
+.command-item .desc { color: var(--muted); font-size: 12.5px; margin-left: 8px; }
+
+@media (max-width: 760px) {
+  #app { grid-template-columns: 190px 1fr; }
+  #session-bar select { max-width: 120px; }
+}
