@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WTWS — WebTransport WebSocket demo</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 2rem auto; max-width: 760px; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; }
+  code, pre { font-family: ui-monospace, monospace; }
+  pre { background: #8882; padding: .75rem; overflow: auto; border-radius: 6px; white-space: pre-wrap; }
+  label { display: inline-block; min-width: 7.5rem; }
+  input, textarea { width: 22rem; max-width: 90%; padding: .3rem; margin: .2rem 0; }
+  button { padding: .4rem 1rem; margin: .4rem 0; cursor: pointer; }
+  .row { margin: .35rem 0; }
+  .ok { color: #1a7f37; } .err { color: #cf222e; }
+  fieldset { margin: 1rem 0; border-radius: 8px; }
+</style>
+</head>
+<body>
+<h1>WTWS demo</h1>
+<p>Tunnels TCP and UDP over a single <code>WebTransport</code> session.
+The server uses a self-signed certificate pinned by hash
+(<code>serverCertificateHashes</code>) — no domain or CA needed.</p>
+
+<fieldset>
+  <legend>Session</legend>
+  <div class="row"><label>Server URL</label><input id="url" size="44"></div>
+  <div class="row"><label>Cert hash (b64)</label><input id="hash" size="44"></div>
+  <div class="row"><label>Token</label><input id="token" size="44" autocomplete="off"></div>
+  <button id="connect">Connect</button>
+  <span id="status">not connected</span>
+</fieldset>
+
+<fieldset>
+  <legend>TCP through the tunnel</legend>
+  <div class="row"><label>Host</label><input id="tcpHost" value="127.0.0.1"></div>
+  <div class="row"><label>Port</label><input id="tcpPort" value="8080"></div>
+  <div class="row"><label>Payload</label><textarea id="tcpPayload" rows="3">GET / HTTP/1.0&#13;&#10;&#13;&#10;</textarea></div>
+  <button id="tcpGo">Send via WTWS</button>
+  <pre id="tcpOut">(response appears here)</pre>
+</fieldset>
+
+<fieldset>
+  <legend>UDP through the tunnel</legend>
+  <div class="row"><label>Host</label><input id="udpHost" value="127.0.0.1"></div>
+  <div class="row"><label>Port</label><input id="udpPort" value="9999"></div>
+  <div class="row"><label>Payload</label><input id="udpPayload" value="ping-udp"></div>
+  <button id="udpGo">Send datagram via WTWS</button>
+  <pre id="udpOut">(reply appears here — needs a UDP echo server on that port)</pre>
+</fieldset>
+
+<script>
+  // Injected by the WTWS demo server; harmless placeholders if opened as a file.
+  window.__WTWS__ = {
+    certHashB64: "__WTWS_CERT_HASH_B64__",
+    port: "__WTWS_PORT__",
+    token: "__WTWS_TOKEN__",
+  };
+</script>
+<script type="module">
+  import { connect } from './wtws.js';
+
+  const $ = (id) => document.getElementById(id);
+  const injected = window.__WTWS__ || {};
+  const looksInjected = injected.certHashB64 && !injected.certHashB64.startsWith('__');
+  $('hash').value = looksInjected ? injected.certHashB64 : '';
+  $('token').value = looksInjected ? (injected.token || '') : '';
+  const wtPort = looksInjected && /^\d+$/.test(injected.port || '') ? injected.port : '4433';
+  $('url').value = `https://${location.hostname}:${wtPort}/wtws`;
+  $('hash').placeholder = 'base64 SHA-256 of server cert (from `wtws-hash.txt` / server log)';
+
+  let conn = null;
+  const setStatus = (msg, cls) => {
+    const el = $('status');
+    el.textContent = msg;
+    el.className = cls || '';
+  };
+
+  $('connect').onclick = async () => {
+    try {
+      setStatus('connecting…');
+      if (conn) conn.close();
+      conn = await connect({
+        url: $('url').value.trim(),
+        certHashB64: $('hash').value.trim() || undefined,
+        token: $('token').value,
+      });
+      setStatus('connected ✓', 'ok');
+    } catch (e) {
+      setStatus('failed: ' + (e && e.message || e), 'err');
+    }
+  };
+
+  $('tcpGo').onclick = async () => {
+    const out = $('tcpOut');
+    if (!conn) { out.textContent = 'connect first'; return; }
+    out.textContent = 'dialing…';
+    try {
+      const tcp = await conn.openTCP($('tcpHost').value.trim(), Number($('tcpPort').value));
+      await tcp.write($('tcpPayload').value);
+      await tcp.close();
+      const reader = tcp.readable.getReader();
+      const chunks = [];
+      const deadline = Date.now() + 10000;
+      for (;;) {
+        const { done, value } = await Promise.race([
+          reader.read(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('read timeout')), Math.max(1, deadline - Date.now()))),
+        ]).catch((e) => { if (e.message === 'read timeout') return { done: true }; throw e; });
+        if (done) break;
+        if (value) chunks.push(value);
+      }
+      const total = chunks.reduce((a, c) => a + c.length, 0);
+      const all = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { all.set(c, off); off += c.length; }
+      out.textContent = new TextDecoder().decode(all) || '(empty response)';
+    } catch (e) {
+      out.textContent = 'error: ' + (e && e.message || e);
+    }
+  };
+
+  $('udpGo').onclick = async () => {
+    const out = $('udpOut');
+    if (!conn) { out.textContent = 'connect first'; return; }
+    out.textContent = 'associating…';
+    try {
+      const assoc = await conn.associateUDP($('udpHost').value.trim(), Number($('udpPort').value));
+      const reply = new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('no reply within 3s')), 3000);
+        assoc.onMessage = (bytes) => { clearTimeout(timer); resolve(bytes); };
+      });
+      await assoc.send($('udpPayload').value);
+      const bytes = await reply;
+      out.textContent = 'reply: ' + new TextDecoder().decode(bytes);
+      await assoc.release();
+    } catch (e) {
+      out.textContent = 'error: ' + (e && e.message || e);
+    }
+  };
+</script>
+</body>
+</html>
