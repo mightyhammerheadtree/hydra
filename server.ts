@@ -3,15 +3,22 @@
 //
 //   node server.ts [--host 127.0.0.1] [--port 3100]
 //
-// Zero required flags. The page talks *directly* to your LarpCode server
-// (default http://127.0.0.1:4096 — start it with `larpcode serve`); LarpCode's
-// server allows localhost origins, so no proxy is needed. This server only
-// serves static files: index.html, app.js, api.js, style.css.
+// Zero required flags. The page talks *directly* to your LarpCode server;
+// LarpCode's server allows localhost origins, so no proxy is needed.
+//
+// Auto-connect: the LarpCode desktop app runs its own managed server
+// instance and records {url, password, pid} in a registration file under its
+// state directory. When bound to loopback, this server reads that file
+// (see discoverLarpcodeService) and exposes it at GET /discovery so a
+// first-run page can connect with no setup at all. Override the search with
+// LARPVIEW_DISCOVERY_FILE=<path to a registration json>. This server
+// otherwise only serves static files: index.html, app.js, api.js, style.css.
 //
 // Runs directly on Node ≥ 22.18 (built-in type stripping); no build step.
 import http from 'node:http';
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -26,12 +33,110 @@ const MIME: Record<string, string> = {
   '.svg': 'image/svg+xml',
 };
 
+export interface DiscoveredService {
+  url: string;
+  password: string;
+  version?: string;
+  pid?: number;
+}
+
+export function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as { code?: string })?.code === 'EPERM';
+  }
+}
+
+/** Parse + validate one registration file's contents. Null when unusable/stale. */
+export function parseRegistration(text: string): DiscoveredService | null {
+  let raw: unknown;
+  try { raw = JSON.parse(text); } catch { return null; }
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.url !== 'string' || !/^https?:\/\//.test(r.url)) return null;
+  const pid = typeof r.pid === 'number' ? r.pid : undefined;
+  if (pid !== undefined && !pidAlive(pid)) return null; // stale registration
+  return {
+    url: r.url.replace(/\/+$/, ''),
+    password: typeof r.password === 'string' ? r.password : '',
+    version: typeof r.version === 'string' ? r.version : undefined,
+    pid,
+  };
+}
+
+export async function readRegistrationFile(file: string): Promise<DiscoveredService | null> {
+  try {
+    return parseRegistration(await readFile(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** Candidate LarpCode state directories that may hold a service registration. */
+export function discoveryDirs(extra: string[] = []): string[] {
+  const dirs: string[] = [];
+  const add = (d?: string): void => { if (d && !dirs.includes(d)) dirs.push(d); };
+  for (const d of extra) add(d);
+  const home = os.homedir();
+  if (process.env.XDG_STATE_HOME) add(path.join(process.env.XDG_STATE_HOME, 'opencode'));
+  add(path.join(home, '.local', 'state', 'opencode'));
+  if (process.platform === 'win32') {
+    const appdata = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    add(path.join(appdata, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
+    add(path.join(local, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
+    add(path.join(appdata, 'opencode'));
+  }
+  if (process.platform === 'darwin') {
+    const lib = path.join(home, 'Library', 'Application Support');
+    add(path.join(lib, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
+    add(path.join(lib, 'opencode'));
+  }
+  return dirs;
+}
+
+/**
+ * Find a live LarpCode desktop service registration: LARPVIEW_DISCOVERY_FILE
+ * first, then `service[-<channel>].json` in each candidate state directory.
+ */
+export async function discoverLarpcodeService(dirs: string[] = discoveryDirs()): Promise<DiscoveredService | null> {
+  const envFile = process.env.LARPVIEW_DISCOVERY_FILE;
+  if (envFile) {
+    const hit = await readRegistrationFile(envFile);
+    if (hit) return hit;
+  }
+  for (const dir of dirs) {
+    let names: string[];
+    try { names = await readdir(dir); } catch { continue; }
+    names.sort((a, b) => (a === 'service.json' ? -1 : b === 'service.json' ? 1 : a.localeCompare(b)));
+    for (const name of names) {
+      if (!/^service(-.*)?\.json$/.test(name)) continue;
+      const hit = await readRegistrationFile(path.join(dir, name));
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+const isLoopbackHost = (h: string): boolean => h === '127.0.0.1' || h === '::1' || h === 'localhost';
+
 /** Serve the larpview web UI. Exported for tests/embedders. */
-export function startStaticServer(opts: { host?: string; port?: number } = {}): Promise<http.Server> {
+export function startStaticServer(opts: { host?: string; port?: number; discoveryDirs?: string[] } = {}): Promise<http.Server> {
   const { host = '127.0.0.1', port = 3100 } = opts;
+  const loopback = isLoopbackHost(host);
   const server = http.createServer(async (req, res) => {
     try {
       const urlPath = decodeURIComponent(new URL(req.url || '/', 'http://localhost').pathname);
+      if (urlPath === '/discovery') {
+        // Loopback-only: this hands the desktop service password to the page,
+        // which is fine on your own machine and never exposed beyond it.
+        const found = loopback ? await discoverLarpcodeService(opts.discoveryDirs ?? discoveryDirs()) : null;
+        res.writeHead(found ? 200 : 404, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(found ?? { error: 'no larpcode service registration found' }) + '\n');
+        return;
+      }
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
       const filePath = path.normalize(path.join(WEB_DIR, rel));
       if (!filePath.startsWith(WEB_DIR)) {
@@ -71,7 +176,10 @@ async function main(): Promise<void> {
   const server = await startStaticServer({ host, port });
   console.log('larpview — LarpCode client for the browser');
   console.log(`  UI        : http://${host}:${port}/`);
-  console.log('  LarpCode  : start the backend with `larpcode serve` (default http://127.0.0.1:4096)');
+  console.log('  LarpCode  : auto-connects to the desktop app service when found; else `larpcode serve`');
+  void discoverLarpcodeService().then((d) => {
+    if (d) console.log(`  Desktop   : found running service at ${d.url} — the page will auto-connect`);
+  }).catch(() => {});
   console.log(`  Page auth : ${host === '127.0.0.1' || host === 'localhost' ? 'open to local tabs' : 'WARNING: bound beyond loopback'}`);
   console.log('  Ctrl+C to stop');
   const shutdown = (): void => { server.close(() => process.exit(0)); };

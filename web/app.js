@@ -864,6 +864,24 @@ renderPermissions();
 if (state.settings?.baseUrl) {
   connect().catch(() => { /* status already shown */ });
 } else {
-  openSettings('Enter your LarpCode server URL to connect — start the backend with `larpcode serve` (default http://127.0.0.1:4096).');
+  // No saved settings: ask our own static server whether a LarpCode desktop
+  // service is already running on this machine (it reads the registration
+  // file the desktop app maintains; loopback-only on the server side).
+  (async () => {
+    try {
+      const res = await fetch('/discovery');
+      if (res.ok) {
+        const d = await res.json();
+        if (d?.url) {
+          state.settings = { baseUrl: d.url, username: 'opencode', password: d.password || '', directory: '' };
+          saveSettings(state.settings);
+          setConnState('auto-connecting to desktop service…');
+          await connect();
+          return;
+        }
+      }
+    } catch { /* fall through to manual settings */ }
+    openSettings('Enter your LarpCode server URL to connect — or start the desktop app / `larpcode serve` (default http://127.0.0.1:4096).');
+  })();
 }
 }

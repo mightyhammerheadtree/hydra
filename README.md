@@ -45,6 +45,28 @@ server **password** if one is set, then *Save & connect*. Settings persist in
 including another machine (the server must allow your origin — localhost
 origins are allowed by default).
 
+## No `larpcode serve` needed (desktop auto-connect)
+
+If the **LarpCode desktop app** is running, you don't need to start a server
+yourself: the desktop app runs its own managed service instance and records
+its address + password in a registration file (`service[-<channel>].json` in
+its state directory). larpview's static server reads that file (loopback
+only, PID-checked) and serves it at `/discovery`; on first run the page
+auto-connects with zero setup — you can disconnect/reconnect or point it at a
+different server any time in Settings.
+
+So the whole flow can be just:
+
+```sh
+# desktop app open (or `larpcode serve` in another terminal)
+npm start   # http://127.0.0.1:3100/ — auto-connects
+```
+
+Notes: `larpcode serve` in the foreground binds the first free port from 4096
+upward and, unless `OPENCODE_PASSWORD` is set, generates a random password
+(printed next to the `server listening on …` line). Exotic installs can point
+discovery at a specific file with `LARPVIEW_DISCOVERY_FILE=/path/to/service.json node server.ts`.
+
 ## Features
 
 - **Sessions**: create, open, rename, fork, archive, delete; last-opened chat reopens on load; running state (Stop button, sidebar dots) from `/api/session/active` + live events.
