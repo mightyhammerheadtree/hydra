@@ -97,25 +97,58 @@ export function discoveryDirs(extra: string[] = []): string[] {
   return dirs;
 }
 
-/**
- * Find a live LarpCode desktop service registration: LARPVIEW_DISCOVERY_FILE
- * first, then `service[-<channel>].json` in each candidate state directory.
- */
-export async function discoverLarpcodeService(dirs: string[] = discoveryDirs()): Promise<DiscoveredService | null> {
+/** All currently-parseable registrations (env file first), de-duplicated. */
+export async function collectRegistrations(dirs: string[] = discoveryDirs()): Promise<DiscoveredService[]> {
+  const out: DiscoveredService[] = [];
+  const seen = new Set<string>();
+  const push = (svc: DiscoveredService | null): void => {
+    if (!svc) return;
+    const key = `${svc.url}
+${svc.password}`;
+    if (!seen.has(key)) { seen.add(key); out.push(svc); }
+  };
   const envFile = process.env.LARPVIEW_DISCOVERY_FILE;
-  if (envFile) {
-    const hit = await readRegistrationFile(envFile);
-    if (hit) return hit;
-  }
+  if (envFile) push(await readRegistrationFile(envFile));
   for (const dir of dirs) {
     let names: string[];
     try { names = await readdir(dir); } catch { continue; }
     names.sort((a, b) => (a === 'service.json' ? -1 : b === 'service.json' ? 1 : a.localeCompare(b)));
     for (const name of names) {
       if (!/^service(-.*)?\.json$/.test(name)) continue;
-      const hit = await readRegistrationFile(path.join(dir, name));
-      if (hit) return hit;
+      push(await readRegistrationFile(path.join(dir, name)));
     }
+  }
+  return out;
+}
+
+/**
+ * True when the server accepts these credentials. Any reply other than
+ * 401/403 counts (a booting server may answer 503 — right server, not ready).
+ */
+export async function probeService(svc: DiscoveredService, fetchImpl: typeof fetch = fetch): Promise<boolean> {
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (svc.password) {
+      headers.Authorization = 'Basic ' + Buffer.from(`opencode:${svc.password}`).toString('base64');
+    }
+    const res = await fetchImpl(`${svc.url}/api/info`, { headers, signal: AbortSignal.timeout(2000) });
+    return res.status !== 401 && res.status !== 403;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The live desktop service: the first registration (env file, then state
+ * dirs) whose credentials the server actually accepts. Registrations with
+ * wrong/stale passwords or unreachable servers are skipped.
+ */
+export async function discoverLarpcodeService(
+  dirs: string[] = discoveryDirs(),
+  fetchImpl: typeof fetch = fetch,
+): Promise<DiscoveredService | null> {
+  for (const svc of await collectRegistrations(dirs)) {
+    if (await probeService(svc, fetchImpl)) return svc;
   }
   return null;
 }

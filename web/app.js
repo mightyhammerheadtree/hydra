@@ -227,7 +227,20 @@ async function connect() {
     else if (state.sessions.length) await openSession(state.sessions[0].id);
   } catch (e) {
     state.wantConnected = false;
-    statusError(e);
+    // Self-heal stale credentials (a password saved from an earlier manual
+    // attempt, or rotated by a desktop restart): re-discover once and retry
+    // before giving up and showing Settings.
+    if (e instanceof LarpApiError && e.status === 401 && !state._discoveryRetry) {
+      state._discoveryRetry = true;
+      const fresh = await fetchDiscovery().catch(() => null);
+      if (fresh && (fresh.baseUrl !== state.settings.baseUrl || fresh.password !== state.settings.password)) {
+        state.settings = fresh;
+        saveSettings(fresh);
+        try { await connect(); return; } catch { /* fall through to the dialog */ }
+      }
+    }
+    const msg = statusError(e);
+    if (!$('#settings-dialog').open) openSettings(msg);
     throw e;
   }
 }
@@ -681,6 +694,7 @@ function wire() {
       password: $('#set-password').value,
     };
     saveSettings(state.settings);
+    state._discoveryRetry = false;
     try {
       await connect();
       st.textContent = 'Connected.';
@@ -849,6 +863,19 @@ function wire() {
   $('#commands-close').addEventListener('click', () => $('#commands-dialog').close());
 }
 
+/** Ask our static server for a discovered desktop service; returns settings or null. */
+async function fetchDiscovery() {
+  try {
+    const res = await fetch('/discovery');
+    if (!res.ok) return null;
+    const d = await res.json();
+    if (!d?.url) return null;
+    return { baseUrl: d.url, username: 'opencode', password: d.password || '', directory: '' };
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // init
 // ---------------------------------------------------------------------------
@@ -868,19 +895,14 @@ if (state.settings?.baseUrl) {
   // service is already running on this machine (it reads the registration
   // file the desktop app maintains; loopback-only on the server side).
   (async () => {
-    try {
-      const res = await fetch('/discovery');
-      if (res.ok) {
-        const d = await res.json();
-        if (d?.url) {
-          state.settings = { baseUrl: d.url, username: 'opencode', password: d.password || '', directory: '' };
-          saveSettings(state.settings);
-          setConnState('auto-connecting to desktop service…');
-          await connect();
-          return;
-        }
-      }
-    } catch { /* fall through to manual settings */ }
+    const found = await fetchDiscovery();
+    if (found) {
+      state.settings = found;
+      saveSettings(found);
+      setConnState('auto-connecting to desktop service…');
+      await connect().catch(() => {});
+      return;
+    }
     openSettings('Enter your LarpCode server URL to connect — or start the desktop app / `larpcode serve` (default http://127.0.0.1:4096).');
   })();
 }

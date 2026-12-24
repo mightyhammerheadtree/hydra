@@ -1,9 +1,10 @@
-// Desktop-service discovery tests: registration parsing/liveness, directory
-// scan, and the loopback-only /discovery endpoint.
+// Desktop-service discovery tests: registration parsing/liveness, credential
+// probing against a fake LarpCode server, and the loopback-only endpoint.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -19,11 +20,29 @@ async function deadPid(): Promise<number> {
   return pid;
 }
 
+/** Minimal fake of the LarpCode API's auth behavior on /api/info. */
+async function fakeLarpcode(expectedPassword: string): Promise<{ url: string; close: () => void }> {
+  const want = 'Basic ' + Buffer.from(`opencode:${expectedPassword}`).toString('base64');
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization === want) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ version: '0.0.0', hostname: 'fake' }));
+    } else {
+      res.writeHead(401, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'unauthorized' }));
+    }
+  });
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const port = (server.address() as { port: number }).port;
+  return { url: `http://127.0.0.1:${port}`, close: () => server.close() };
+}
+
+const reg = (url: string, password: string, pid: number = process.pid): string =>
+  JSON.stringify({ url, pid, password, version: '9.9.9' });
+
 test('parseRegistration accepts a live registration, rejects stale/garbage', async () => {
-  const live = parseRegistration(JSON.stringify({
-    id: 'x', version: '1.2.3', url: 'http://127.0.0.1:49152/', pid: process.pid, password: 'pw',
-  }));
-  assert.deepEqual(live, { url: 'http://127.0.0.1:49152', password: 'pw', version: '1.2.3', pid: process.pid });
+  const live = parseRegistration(reg('http://127.0.0.1:49152/', 'pw'));
+  assert.deepEqual(live, { url: 'http://127.0.0.1:49152', password: 'pw', version: '9.9.9', pid: process.pid });
 
   const noPw = parseRegistration(JSON.stringify({ url: 'http://127.0.0.1:4096', pid: process.pid }));
   assert.equal(noPw?.password, '');
@@ -38,42 +57,44 @@ test('parseRegistration accepts a live registration, rejects stale/garbage', asy
   assert.equal(stale, null, 'dead pid → stale registration ignored');
 });
 
-test('discoverLarpcodeService scans state dirs for service[-channel].json', async () => {
+test('discovery probes credentials and skips wrong-password registrations', async () => {
+  const fake = await fakeLarpcode('right-password');
   const dir = await mkdtemp(path.join(os.tmpdir(), 'larpview-discovery-'));
   try {
     assert.equal(await discoverLarpcodeService([dir]), null, 'empty dir → null');
 
-    await writeFile(path.join(dir, 'unrelated.json'), '{}');
-    await writeFile(path.join(dir, 'service-prod.json'), JSON.stringify({
-      url: 'http://127.0.0.1:49152', pid: process.pid, password: 's3cret', version: '9.9.9',
-    }));
-    const hit = await discoverLarpcodeService([dir]);
-    assert.equal(hit?.url, 'http://127.0.0.1:49152');
-    assert.equal(hit?.password, 's3cret');
+    // Wrong password only → nothing usable.
+    await writeFile(path.join(dir, 'service.json'), reg(fake.url, 'wrong-password'));
+    assert.equal(await discoverLarpcodeService([dir]), null, '401 credentials are skipped');
 
-    // A stale (dead-pid) plain service.json must not shadow a live channel file.
-    await writeFile(path.join(dir, 'service.json'), JSON.stringify({
-      url: 'http://127.0.0.1:4096', pid: await deadPid(), password: 'old',
-    }));
+    // A second registration with the right password wins (service.json sorts
+    // first, so this also proves probing falls through past a bad entry).
+    await writeFile(path.join(dir, 'service-prod.json'), reg(fake.url, 'right-password'));
+    const hit = await discoverLarpcodeService([dir]);
+    assert.equal(hit?.url, fake.url);
+    assert.equal(hit?.password, 'right-password');
+
+    // Dead-pid plain registration must not shadow the live one either.
+    await writeFile(path.join(dir, 'service.json'), reg('http://127.0.0.1:4096', 'old', await deadPid()));
     const hit2 = await discoverLarpcodeService([dir]);
-    assert.equal(hit2?.password, 's3cret', 'live registration wins over stale one');
+    assert.equal(hit2?.password, 'right-password');
   } finally {
+    fake.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
 
-test('/discovery serves the registration on loopback and hides it off-loopback', async () => {
+test('/discovery serves validated credentials on loopback, hides them off-loopback', async () => {
+  const fake = await fakeLarpcode('pw');
   const dir = await mkdtemp(path.join(os.tmpdir(), 'larpview-discovery-'));
-  await writeFile(path.join(dir, 'service.json'), JSON.stringify({
-    url: 'http://127.0.0.1:49152', pid: process.pid, password: 'pw',
-  }));
+  await writeFile(path.join(dir, 'service.json'), reg(fake.url, 'pw'));
   const loop = await startStaticServer({ host: '127.0.0.1', port: 0, discoveryDirs: [dir] });
   const wide = await startStaticServer({ host: '0.0.0.0', port: 0, discoveryDirs: [dir] });
   try {
     const res = await fetch(`http://127.0.0.1:${(loop.address() as { port: number }).port}/discovery`);
     assert.equal(res.status, 200);
     const body = await res.json() as { url: string; password: string };
-    assert.equal(body.url, 'http://127.0.0.1:49152');
+    assert.equal(body.url, fake.url);
     assert.equal(body.password, 'pw');
 
     const res2 = await fetch(`http://127.0.0.1:${(wide.address() as { port: number }).port}/discovery`);
@@ -84,6 +105,7 @@ test('/discovery serves the registration on loopback and hides it off-loopback',
   } finally {
     loop.close();
     wide.close();
+    fake.close();
     await rm(dir, { recursive: true, force: true });
   }
 });
