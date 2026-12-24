@@ -22,7 +22,9 @@ export function basicAuthHeader(username, password) {
   const raw = `${username}:${password}`;
   const bytes = new TextEncoder().encode(raw);
   let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
   return 'Basic ' + btoa(bin);
 }
 
@@ -56,11 +58,13 @@ export function createSseParser(onEvent) {
   return {
     push(text) {
       buffer += text;
+      let start = 0;
       let idx;
-      while ((idx = buffer.indexOf('\n')) >= 0) {
-        feedLine(buffer.slice(0, idx));
-        buffer = buffer.slice(idx + 1);
+      while ((idx = buffer.indexOf('\n', start)) >= 0) {
+        feedLine(buffer.slice(start, idx));
+        start = idx + 1;
       }
+      if (start) buffer = buffer.slice(start);
     },
     flush() {
       if (buffer) { feedLine(buffer); buffer = ''; }
@@ -107,6 +111,9 @@ export class LarpApi {
     this.username = username || 'opencode';
     this.password = password || '';
     this.directory = directory || '';
+    // Credentials never change on an instance, so encode them once instead
+    // of re-running TextEncoder + base64 on every request.
+    this._authHeader = this.password ? basicAuthHeader(this.username, this.password) : '';
     this.fetch = fetchImpl || ((...args) => fetch(...args));
   }
 
@@ -114,7 +121,7 @@ export class LarpApi {
 
   _headers(extra = {}) {
     const h = { Accept: 'application/json', ...extra };
-    if (this.password) h.Authorization = basicAuthHeader(this.username, this.password);
+    if (this._authHeader) h.Authorization = this._authHeader;
     if (this.directory) h['x-opencode-directory'] = encodeURIComponent(this.directory);
     return h;
   }

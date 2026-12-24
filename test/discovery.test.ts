@@ -93,6 +93,7 @@ test('/discovery serves validated credentials on loopback, hides them off-loopba
   try {
     const res = await fetch(`http://127.0.0.1:${(loop.address() as { port: number }).port}/discovery`);
     assert.equal(res.status, 200);
+    assert.equal(res.headers.get('cache-control'), 'no-store', 'discovery (password-bearing) is never cacheable');
     const body = await res.json() as { url: string; password: string };
     assert.equal(body.url, fake.url);
     assert.equal(body.password, 'pw');

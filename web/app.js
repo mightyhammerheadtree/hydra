@@ -14,13 +14,15 @@ const $ = (sel) => document.querySelector(sel);
 const SETTINGS_KEY = 'larpview.settings';
 const LAST_SESSION_KEY = 'larpview.lastSession';
 const PAGE_SIZE = 100;
+const ROW_ACTIONS = [['rename', 'Rename'], ['fork', 'Fork'], ['archive', 'Archive'], ['delete', 'Delete']];
 
-// The m3svelte bundle is browser-only; import it lazily behind a DOM guard
-// so pure helpers (mdLite) remain importable under Node tests.
+// The m3svelte bundle is browser-only (and ~1.3 MB), so it is NOT awaited:
+// the shell wires up instantly with native fallbacks, the bundle downloads
+// in parallel (see <link rel=modulepreload> in index.html), and controls
+// upgrade in place when it arrives (upgradeControls). The DOM guard keeps
+// pure helpers (mdLite) importable under Node tests.
 let M3 = null;
-if (typeof document !== 'undefined') {
-  try { M3 = await import('./m3svelte.js'); } catch { M3 = null; }
-}
+let snackbarMounted = false;
 
 // Inline Material Symbols (Iconify path data) — no runtime icon CDN needed.
 const ICON = (body) => ({ width: 24, height: 24, body });
@@ -222,14 +224,10 @@ function bagMount(key, target, Comp, props) {
   }
 }
 
-function fallbackGlyph(label) {
-  return label || '+';
-}
-
 function m3Button(slotId, { variant = 'filled', label = '', icon = null, iconOnly = false, onclick = null, disabled = false, ariaLabel = null, style = null } = {}) {
   const fallback = (slot) => {
-    const b = el('button', `m3-fallback-btn ${variant === 'filled' ? 'filled' : variant === 'tonal' ? 'tonal' : ''}`, iconOnly ? fallbackGlyph(ariaLabel ? '' : label) : label);
-    if (iconOnly && !label) b.textContent = ariaLabel === 'Attach files' ? '+' : ariaLabel === 'Slash commands' ? '/' : '•';
+    const glyph = ariaLabel === 'Attach files' ? '+' : ariaLabel === 'Slash commands' ? '/' : '•';
+    const b = el('button', `m3-fallback-btn ${variant === 'filled' ? 'filled' : variant === 'tonal' ? 'tonal' : ''}`, iconOnly ? glyph : label);
     b.type = 'button';
     b.disabled = disabled;
     if (ariaLabel) b.setAttribute('aria-label', ariaLabel);
@@ -238,12 +236,6 @@ function m3Button(slotId, { variant = 'filled', label = '', icon = null, iconOnl
     slot.appendChild(b);
     return b;
   };
-  if (!M3?.Button) {
-    const slot = document.getElementById(slotId);
-    if (!slot) return null;
-    slot.replaceChildren();
-    return fallback(slot);
-  }
   const props = {
     variant,
     disabled: !!disabled,
@@ -254,7 +246,7 @@ function m3Button(slotId, { variant = 'filled', label = '', icon = null, iconOnl
   if (icon) props.icon = icon;
   if (ariaLabel) props['aria-label'] = ariaLabel;
   if (style) props.style = style;
-  return mountSlot(slotId, M3.Button, props, fallback);
+  return mountSlot(slotId, M3?.Button, props, fallback);
 }
 
 function setSlotDisabled(slotId, disabled) {
@@ -281,13 +273,7 @@ function mountSelect(slotId, { label, options, value = '', disabled = false, onc
     slot.appendChild(sel);
     return sel;
   };
-  if (!M3?.SelectOutlined) {
-    const slot = document.getElementById(slotId);
-    if (!slot) return null;
-    slot.replaceChildren();
-    return fallback(slot);
-  }
-  return mountSlot(slotId, M3.SelectOutlined, {
+  return mountSlot(slotId, M3?.SelectOutlined, {
     label,
     options,
     value,
@@ -315,12 +301,6 @@ function mountField(slotId, { label, value = '', type = null, multiline = false,
     slot.appendChild(input);
     return input;
   };
-  if (!M3 || !Comp) {
-    const slot = document.getElementById(slotId);
-    if (!slot) return null;
-    slot.replaceChildren();
-    return fallback(slot);
-  }
   const props = { label, value };
   if (type) props.type = type;
   if (multiline) {
@@ -339,6 +319,35 @@ function notify(message, isError = false) {
     try { M3.snackbar(message, undefined, true, isError ? 8000 : 4000); return; } catch { /* fall through */ }
   }
   setConnState(message, isError ? 'error' : '');
+}
+
+const FIELD_SLOTS = ['input-slot', 'set-url-slot', 'set-directory-slot', 'set-username-slot', 'set-password-slot'];
+
+/** Swap the native fallbacks for real M3 components once the bundle lands. */
+function upgradeControls() {
+  try {
+    const keep = {};
+    for (const id of FIELD_SLOTS) keep[id] = getFieldValue(id);
+    const activeId = FIELD_SLOTS.find((id) => document.getElementById(id)?.contains(document.activeElement));
+    mountStaticControls();
+    for (const id of FIELD_SLOTS) if (keep[id]) setFieldValue(id, keep[id]);
+    renderModelSelect();
+    renderAgentSelect();
+    renderSessionBarButtons();
+    historySig = '';
+    useListItems = null;
+    renderHistory();
+    permsSig = null;
+    renderPermissions();
+    if (activeId) focusField(activeId);
+  } catch { /* fallbacks stay; they are fully functional */ }
+}
+
+/** Import the vendored bundle in the background; upgrade controls on arrival. */
+function loadM3() {
+  import('./m3svelte.js')
+    .then((mod) => { M3 = mod; upgradeControls(); })
+    .catch(() => { /* bundle failed: native fallbacks remain in place */ });
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +425,7 @@ async function connect() {
   setConnState('connecting…');
   try {
     const info = await state.api.info();
+    state._discoveryRetry = false;
     setConnState(`connected · ${info.hostname || ''} v${info.version || ''}`.trim(), 'connected');
     $('#server-label').textContent = s.baseUrl;
     await loadCatalogs();
@@ -470,13 +480,15 @@ async function loadCatalogs() {
   renderAgentSelect();
 }
 
+async function pollTick() {
+  if (!state.wantConnected || document.hidden) return;
+  try { state.active = await state.api.activeSessions(); renderHistory(); renderSessionBarButtons(); } catch { /* transient */ }
+  if (state.currentID) loadPermissions().catch(() => {});
+}
+
 function startPolls() {
   clearInterval(state.pollTimer);
-  state.pollTimer = setInterval(async () => {
-    if (!state.wantConnected || document.hidden) return;
-    try { state.active = await state.api.activeSessions(); renderHistory(); renderSessionBarButtons(); } catch { /* transient */ }
-    if (state.currentID) loadPermissions().catch(() => {});
-  }, 3000);
+  state.pollTimer = setInterval(pollTick, 3000);
 }
 
 function startEvents() {
@@ -494,8 +506,9 @@ function startEvents() {
 function onEvent(ev) {
   if (!ev || typeof ev.type !== 'string') return;
   if (ev.type === 'server.connected') {
-    $('#conn-state')?.classList.remove('error');
-    $('#conn-state')?.classList.add('connected');
+    const n = $('#conn-state');
+    n?.classList.remove('error');
+    n?.classList.add('connected');
     return;
   }
   // Debounced refetch: session-ish events refresh list + current chat.
@@ -504,7 +517,7 @@ function onEvent(ev) {
     if (!state.wantConnected) return;
     loadSessions().catch(() => {});
     if (state.currentID) loadMessages(false).catch(() => {});
-    loadPermissions().catch(() => {});
+    loadPermissions(true).catch(() => {});
     state.api.activeSessions().then((a) => { state.active = a; renderHistory(); renderSessionBarButtons(); }).catch(() => {});
   }, 150);
 }
@@ -539,9 +552,7 @@ function renderHistory() {
   bagClear('history');
   nav.replaceChildren();
   if (!state.sessions.length) {
-    const empty = el('div', 'muted', state.api ? 'No chats yet.' : 'Not connected.');
-    empty.style.padding = '8px 12px';
-    nav.appendChild(empty);
+    nav.appendChild(el('div', 'muted empty-note', state.api ? 'No chats yet.' : 'Not connected.'));
     return;
   }
 
@@ -555,7 +566,7 @@ function renderHistory() {
       const wrap = el('div', `history-item${s.id === state.currentID ? ' active' : ''}`);
       wrap.dataset.sessionID = s.id;
       ul.appendChild(wrap);
-      const actions = [['rename', 'Rename'], ['fork', 'Fork'], ['archive', 'Archive'], ['delete', 'Delete']]
+      const actions = ROW_ACTIONS
         .map(([a, label]) => `<button type="button" data-action="${a}" data-session-id="${escapeHtml(s.id)}">${label}</button>`)
         .join('');
       const inst = bagMount('history', wrap, M3.ListItem, {
@@ -578,17 +589,15 @@ function renderHistory() {
   // Fallback rows (no M3 ListItem): plain token-styled DOM.
   for (const s of state.sessions) {
     const running = state.active[s.id]?.type === 'running';
-    const item = el('div', `history-item${s.id === state.currentID ? ' active' : ''}`);
+    const item = el('div', `history-item fb${s.id === state.currentID ? ' active' : ''}`);
     item.dataset.sessionID = s.id;
-    item.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px 12px;cursor:pointer;';
     const dot = el('span', `run-dot${running ? ' on' : ''}`);
-    const title = el('span', '', s.title || 'Untitled chat');
-    title.style.cssText = 'flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+    const title = el('span', 'fb-title', s.title || 'Untitled chat');
     const when = el('span', 'muted', fmtWhen(s.time?.updated ?? s.time?.created));
     when.style.fontSize = '11.5px';
     item.append(dot, title, when);
     const acts = el('span', 'row-actions');
-    for (const [action, label] of [['rename', 'Rename'], ['fork', 'Fork'], ['archive', 'Archive'], ['delete', 'Delete']]) {
+    for (const [action, label] of ROW_ACTIONS) {
       const b = el('button', '', label);
       b.type = 'button';
       b.dataset.action = action;
@@ -607,10 +616,13 @@ async function openSession(sessionID) {
   state.current = await state.api.getSession(sessionID).catch(() => null)
     || state.sessions.find((s) => s.id === sessionID) || null;
   historySig = '';
+  messagesSig = null;
+  permsSig = null;
+  state.openDetails.clear();
   renderHistory();
   renderSessionBar();
   await loadMessages(true).catch((e) => statusError(e));
-  await loadPermissions().catch(() => {});
+  await loadPermissions(true).catch(() => {});
 }
 
 function clearCurrent() {
@@ -620,6 +632,9 @@ function clearCurrent() {
   state.permissions = [];
   try { localStorage.removeItem(LAST_SESSION_KEY); } catch { /* ignore */ }
   historySig = '';
+  messagesSig = null;
+  permsSig = null;
+  state.openDetails.clear();
   renderHistory();
   renderSessionBar();
   renderMessages();
@@ -630,6 +645,30 @@ function clearCurrent() {
 // session bar (title, model/agent pickers, compact/stop, running progress)
 // ---------------------------------------------------------------------------
 
+function modelValue() {
+  const cur = state.current?.model;
+  return cur ? JSON.stringify({ id: cur.id, providerID: cur.providerID }) : '';
+}
+
+/** Shared model/agent picker: mount the select, sync it to the session value. */
+function renderPicker(slotId, label, options, disabled, currentValue, apply) {
+  mountSelect(slotId, {
+    label,
+    options,
+    value: '',
+    disabled,
+    onchange: async (value) => {
+      if (!state.currentID || !value) return;
+      try {
+        await apply(value);
+        state.current = await state.api.getSession(state.currentID).catch(() => state.current);
+        renderSessionBar();
+      } catch (err) { statusError(err); renderSessionBar(); }
+    },
+  });
+  if (currentValue) setSelectValue(slotId, currentValue);
+}
+
 function renderModelSelect() {
   const options = state.models.length
     ? state.models.flatMap((m) => {
@@ -637,52 +676,18 @@ function renderModelSelect() {
         return ref ? [{ value: JSON.stringify(ref), text: `${m.providerID}/${m.name || m.modelID || m.id}` }] : [];
       })
     : [{ value: '', text: 'No models' }];
-  mountSelect('model-select-slot', {
-    label: 'Model',
-    options,
-    value: '',
-    disabled: !state.models.length || !state.currentID,
-    onchange: async (value) => {
-      if (!state.currentID || !value) return;
-      try {
-        await state.api.switchModel(state.currentID, JSON.parse(value));
-        state.current = await state.api.getSession(state.currentID).catch(() => state.current);
-        renderSessionBar();
-      } catch (err) { statusError(err); renderSessionBar(); }
-    },
-  });
-  syncModelSelect();
-}
-
-function syncModelSelect() {
-  const cur = state.current?.model;
-  if (!cur) return;
-  setSelectValue('model-select-slot', JSON.stringify({ id: cur.id, providerID: cur.providerID }));
+  renderPicker('model-select-slot', 'Model', options,
+    !state.models.length || !state.currentID, modelValue(),
+    (v) => state.api.switchModel(state.currentID, JSON.parse(v)));
 }
 
 function renderAgentSelect() {
   const options = state.agents.length
     ? state.agents.map((a) => ({ value: a.id, text: a.name || a.id }))
     : [{ value: '', text: 'No agents' }];
-  mountSelect('agent-select-slot', {
-    label: 'Agent',
-    options,
-    value: '',
-    disabled: !state.agents.length || !state.currentID,
-    onchange: async (value) => {
-      if (!state.currentID || !value) return;
-      try {
-        await state.api.switchAgent(state.currentID, value);
-        state.current = await state.api.getSession(state.currentID).catch(() => state.current);
-        renderSessionBar();
-      } catch (err) { statusError(err); renderSessionBar(); }
-    },
-  });
-  syncAgentSelect();
-}
-
-function syncAgentSelect() {
-  if (state.current?.agent) setSelectValue('agent-select-slot', state.current.agent);
+  renderPicker('agent-select-slot', 'Agent', options,
+    !state.agents.length || !state.currentID, state.current?.agent || '',
+    (v) => state.api.switchAgent(state.currentID, v));
 }
 
 let runningBarInst = null;
@@ -713,8 +718,9 @@ function renderSessionBar() {
   const s = state.current;
   $('#session-title').textContent = s ? (s.title || 'Untitled chat') : 'No chat selected';
   $('#session-title').title = s?.location?.directory || '';
-  syncModelSelect();
-  syncAgentSelect();
+  const mv = modelValue();
+  if (mv) setSelectValue('model-select-slot', mv);
+  if (state.current?.agent) setSelectValue('agent-select-slot', state.current.agent);
   renderSessionBarButtons();
 }
 
@@ -792,9 +798,38 @@ function messageHtml(m) {
   return '';
 }
 
+let messagesSig = null;
+
+/** Cheap change fingerprint: ids/timestamps plus per-part lengths/statuses.
+ *  Lets unchanged refetches (polls, SSE bursts) skip the full DOM rebuild. */
+function fingerprintMessages() {
+  let s = '';
+  for (const m of state.messages) {
+    s += `${m.id}:${m.time?.updated ?? m.time?.created ?? ''}:${m.type}:`;
+    if (m.type === 'user') {
+      s += `${(m.text || '').length}:${(m.files || []).length}`;
+    } else if (m.type === 'assistant') {
+      for (const p of m.content || []) {
+        const st = p.state || {};
+        s += `${p.type}${p.text?.length || 0}${st.status || ''}${Array.isArray(st.content) ? st.content.length : 0}${st.output?.length || 0};`;
+      }
+      s += `${m.cost || 0}:${m.tokens?.input || 0}/${m.tokens?.output || 0}:${m.error ? errText(m.error).length : 0}`;
+    } else if (m.type === 'shell') {
+      s += `${m.status || ''}:${typeof m.output === 'string' ? m.output.length : m.output ? 1 : 0}`;
+    } else {
+      s += `${(m.text || m.description || '').length}${m.agent || ''}${m.model?.id || ''}${m.location?.directory || ''}`;
+    }
+    s += '|';
+  }
+  return s;
+}
+
 function renderMessages() {
   const box = $('#messages');
   if (!box) return;
+  const sig = `${state.currentID || ''}#${fingerprintMessages()}`;
+  if (sig === messagesSig) return;
+  messagesSig = sig;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 160;
   if (!state.currentID) {
     box.innerHTML = `<div class="empty-state">Select a chat on the left, or start a new one.</div>`;
@@ -812,11 +847,16 @@ function renderMessages() {
 // permissions
 // ---------------------------------------------------------------------------
 
-async function loadPermissions() {
+let lastGlobalPermsAt = 0;
+
+async function loadPermissions(force = false) {
   if (!state.currentID) { state.permissions = []; renderPermissions(); return; }
   let list = [];
   try { list = await state.api.listSessionPermissions(state.currentID); } catch { list = []; }
-  if (!list.length) {
+  // The global-list fallback doubles quiet-period polling cost, so polls run
+  // it at most every 30s; SSE-triggered loads pass force=true.
+  if (!list.length && (force || Date.now() - lastGlobalPermsAt > 30_000)) {
+    lastGlobalPermsAt = Date.now();
     try {
       const all = await state.api.listPermissionRequests();
       list = all.filter((r) => !r.sessionID || r.sessionID === state.currentID);
@@ -826,9 +866,16 @@ async function loadPermissions() {
   renderPermissions();
 }
 
+let permsSig = null;
+
 function renderPermissions() {
   const box = $('#permissions');
   if (!box) return;
+  // Skip unmount/remount churn when the request set is unchanged (the 3s
+  // poll calls this constantly; each card mounts three M3 buttons).
+  const sig = state.permissions.map((r) => `${r.id}:${r.action || ''}:${(r.resources || []).join(',')}:${JSON.stringify(r.metadata || null)}`).join('|');
+  if (sig === permsSig) return;
+  permsSig = sig;
   bagClear('permissions');
   box.replaceChildren();
   state.permissions.forEach((r, idx) => {
@@ -920,7 +967,7 @@ function openSettings(status) {
   setFieldValue('set-password-slot', s.password || '');
   const st = $('#settings-status');
   st.textContent = status || '';
-  st.className = status ? '' : '';
+  st.className = '';
   const d = $('#settings-dialog');
   if (!d.open) d.showModal();
 }
@@ -929,16 +976,17 @@ async function loadLarpSettings() {
   const box = $('#larp-settings');
   try {
     const r = await state.api.larpcodeSettings();
+    let text;
     if (r && typeof r === 'object' && !Array.isArray(r)) {
       const entries = Object.entries(r).slice(0, 24);
-      box.textContent = entries.length
+      text = entries.length
         ? entries.map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`).join('\n')
         : JSON.stringify(r, null, 2);
-      box.style.whiteSpace = 'pre-wrap';
     } else {
-      box.textContent = JSON.stringify(r, null, 2);
-      box.style.whiteSpace = 'pre-wrap';
+      text = JSON.stringify(r, null, 2);
     }
+    box.textContent = text;
+    box.style.whiteSpace = 'pre-wrap';
   } catch {
     box.textContent = 'LarpCode settings endpoint not available on this server.';
   }
@@ -1112,9 +1160,10 @@ function mountStaticControls() {
     enter: () => sendCurrent(),
   });
 
-  // Snackbar host (imperative toasts via M3.snackbar()).
-  if (M3?.Snackbar && M3.mount) {
-    try { M3.mount(M3.Snackbar, { target: $('#snackbar-root') }); } catch { /* notifications degrade to conn-state */ }
+  // Snackbar host (imperative toasts via M3.snackbar()); mount once, even
+  // though mountStaticControls runs again when the bundle upgrades the UI.
+  if (!snackbarMounted && M3?.Snackbar && M3.mount) {
+    try { M3.mount(M3.Snackbar, { target: $('#snackbar-root') }); snackbarMounted = true; } catch { /* notifications degrade to conn-state */ }
   }
 }
 
@@ -1124,9 +1173,7 @@ function openCommands() {
   list.replaceChildren();
   const items = state.commands;
   if (!items.length) {
-    const empty = el('div', 'muted', 'No commands available.');
-    empty.style.padding = '8px 12px';
-    list.appendChild(empty);
+    list.appendChild(el('div', 'muted empty-note', 'No commands available.'));
   } else if (M3?.ListItem) {
     const ul = el('ul');
     list.appendChild(ul);
@@ -1151,7 +1198,6 @@ function openCommands() {
 function renderCommandRowsFallback(list, items) {
   for (const c of items) {
     const item = el('div', 'command-item');
-    item.style.cssText = 'padding:8px 12px;border-radius:8px;cursor:pointer;';
     item.appendChild(el('code', '', `/${c.name}`));
     if (c.description) item.appendChild(el('span', 'muted', ` — ${c.description}`));
     item.addEventListener('click', () => insertCommand(c.name));
@@ -1171,6 +1217,10 @@ function insertCommand(name) {
 
 function wire() {
   mountStaticControls();
+
+  // Refresh immediately when the tab becomes visible again (polls pause
+  // while hidden, so the sidebar may be up to one interval stale).
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) pollTick(); });
 
   // History row actions (capture phase so they run before ListItem onclick).
   const nav = $('#history');
@@ -1264,6 +1314,7 @@ async function fetchDiscovery() {
 // Guarded so pure helpers (mdLite) can be imported under Node tests.
 if (typeof document !== 'undefined') {
   wire();
+  loadM3(); // background M3 upgrade (see upgradeControls)
   state.settings = loadSettings();
   renderHistory();
   renderSessionBar();

@@ -12,10 +12,12 @@
 // (see discoverLarpcodeService) and exposes it at GET /discovery so a
 // first-run page can connect with no setup at all. Override the search with
 // LARPVIEW_DISCOVERY_FILE=<path to a registration json>. This server
-// otherwise only serves static files: index.html, app.js, api.js, style.css.
+// otherwise only serves static files from web/ (index.html, app.js, api.js,
+// m3svelte.js, style.css) with ETag revalidation and gzip for text assets.
 //
 // Runs directly on Node ≥ 22.18 (built-in type stripping); no build step.
 import http from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { createReadStream } from 'node:fs';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
@@ -113,10 +115,10 @@ ${svc.password}`;
     let names: string[];
     try { names = await readdir(dir); } catch { continue; }
     names.sort((a, b) => (a === 'service.json' ? -1 : b === 'service.json' ? 1 : a.localeCompare(b)));
-    for (const name of names) {
-      if (!/^service(-.*)?\.json$/.test(name)) continue;
-      push(await readRegistrationFile(path.join(dir, name)));
-    }
+    const files = names.filter((n) => /^service(-.*)?\.json$/.test(n));
+    // Read in parallel (order preserved) — usually just one file per dir.
+    const found = await Promise.all(files.map((n) => readRegistrationFile(path.join(dir, n))));
+    for (const svc of found) push(svc);
   }
   return out;
 }
@@ -147,26 +149,99 @@ export async function discoverLarpcodeService(
   dirs: string[] = discoveryDirs(),
   fetchImpl: typeof fetch = fetch,
 ): Promise<DiscoveredService | null> {
-  for (const svc of await collectRegistrations(dirs)) {
-    if (await probeService(svc, fetchImpl)) return svc;
-  }
-  return null;
+  const candidates = await collectRegistrations(dirs);
+  // Probe in parallel, but keep registration order: first accepted wins.
+  const accepted = await Promise.all(candidates.map((svc) => probeService(svc, fetchImpl)));
+  const i = accepted.findIndex(Boolean);
+  return i >= 0 ? candidates[i] : null;
 }
 
 const isLoopbackHost = (h: string): boolean => h === '127.0.0.1' || h === '::1' || h === 'localhost';
+
+// Static assets are few and small (largest: the 1.3 MB m3svelte bundle), so
+// cache each file's bytes — plus a pre-gzipped copy — keyed by mtime/size.
+// Repeat loads then cost a 304 revalidation instead of re-sending the body,
+// and gzip cuts the bundle's transfer from ~1.3 MB to ~280 KB.
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
+const MAX_CACHED_BYTES = 8 * 1024 * 1024;
+
+interface StaticEntry {
+  etag: string;
+  mtimeMs: number;
+  size: number;
+  raw?: Buffer;
+  gz?: Buffer;
+}
+
+const staticCache = new Map<string, StaticEntry>();
+
+async function staticEntry(filePath: string, mtimeMs: number, size: number): Promise<StaticEntry> {
+  const hit = staticCache.get(filePath);
+  if (hit && hit.mtimeMs === mtimeMs && hit.size === size) return hit;
+  const entry: StaticEntry = {
+    etag: `"${size.toString(36)}-${Math.floor(mtimeMs).toString(36)}"`,
+    mtimeMs,
+    size,
+  };
+  if (size <= MAX_CACHED_BYTES) {
+    entry.raw = await readFile(filePath);
+    if (entry.raw.length === size && COMPRESSIBLE.has(path.extname(filePath)) && size >= 1024) {
+      entry.gz = gzipSync(entry.raw, { level: 6 });
+    }
+  }
+  staticCache.set(filePath, entry);
+  return entry;
+}
+
+/** Pre-compress known assets at startup so the first page hit is already fast. */
+async function warmStaticCache(): Promise<void> {
+  let names: string[];
+  try { names = await readdir(WEB_DIR); } catch { return; }
+  await Promise.all(names.map(async (name) => {
+    const filePath = path.join(WEB_DIR, name);
+    const st = await stat(filePath).catch(() => null);
+    if (st?.isFile()) await staticEntry(filePath, st.mtimeMs, st.size).catch(() => {});
+  }));
+}
 
 /** Serve the larpview web UI. Exported for tests/embedders. */
 export function startStaticServer(opts: { host?: string; port?: number; discoveryDirs?: string[] } = {}): Promise<http.Server> {
   const { host = '127.0.0.1', port = 3100 } = opts;
   const loopback = isLoopbackHost(host);
+  void warmStaticCache();
+
+  // /discovery rescans registration files and probes the service; cache the
+  // result briefly (and share one in-flight scan) so repeat hits are free.
+  let discAt = 0;
+  let discVal: DiscoveredService | null = null;
+  let discInflight: Promise<DiscoveredService | null> | null = null;
+  const discoveryCached = (): Promise<DiscoveredService | null> => {
+    if (discInflight) return discInflight;
+    if (Date.now() - discAt < 2000) return Promise.resolve(discVal);
+    discInflight = discoverLarpcodeService(opts.discoveryDirs ?? discoveryDirs())
+      .then((v) => { discVal = v; discAt = Date.now(); discInflight = null; return v; })
+      .catch(() => { discInflight = null; return discVal; });
+    return discInflight;
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
-      const urlPath = decodeURIComponent(new URL(req.url || '/', 'http://localhost').pathname);
+      let urlPath: string;
+      try {
+        urlPath = decodeURIComponent(new URL(req.url || '/', 'http://localhost').pathname);
+      } catch {
+        res.writeHead(400, { 'content-type': 'text/plain' });
+        res.end('bad request\n');
+        return;
+      }
       if (urlPath === '/discovery') {
         // Loopback-only: this hands the desktop service password to the page,
         // which is fine on your own machine and never exposed beyond it.
-        const found = loopback ? await discoverLarpcodeService(opts.discoveryDirs ?? discoveryDirs()) : null;
-        res.writeHead(found ? 200 : 404, { 'content-type': 'application/json; charset=utf-8' });
+        const found = loopback ? await discoveryCached() : null;
+        res.writeHead(found ? 200 : 404, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        });
         res.end(JSON.stringify(found ?? { error: 'no larpcode service registration found' }) + '\n');
         return;
       }
@@ -183,10 +258,37 @@ export function startStaticServer(opts: { host?: string; port?: number; discover
         res.end('not found\n');
         return;
       }
-      res.writeHead(200, { 'content-type': MIME[path.extname(filePath)] || 'application/octet-stream' });
+      const entry = await staticEntry(filePath, st.mtimeMs, st.size);
+      const ext = path.extname(filePath);
+      const headers: http.OutgoingHttpHeaders = {
+        'content-type': MIME[ext] || 'application/octet-stream',
+        etag: entry.etag,
+        // Revalidate every load (cheap 304s); never heuristic-cache a page
+        // or script that may have just been updated on disk.
+        'cache-control': 'no-cache',
+      };
+      if (COMPRESSIBLE.has(ext)) headers.vary = 'Accept-Encoding';
+      const inm = req.headers['if-none-match'];
+      if (inm && inm.split(',').map((v) => v.trim()).includes(entry.etag)) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+      const headOnly = req.method === 'HEAD';
+      if (entry.raw) {
+        const useGz = !!entry.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+        const body: Buffer = useGz ? (entry.gz as Buffer) : entry.raw;
+        if (useGz) headers['content-encoding'] = 'gzip';
+        headers['content-length'] = String(body.length);
+        res.writeHead(200, headers);
+        res.end(headOnly ? undefined : body);
+        return;
+      }
+      res.writeHead(200, headers);
+      if (headOnly) { res.end(); return; }
       createReadStream(filePath).pipe(res);
     } catch {
-      res.writeHead(500, { 'content-type': 'text/plain' });
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' });
       res.end('server error\n');
     }
   });

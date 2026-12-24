@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { gunzipSync } from 'node:zlib';
 import {
   LarpApi,
   LarpApiError,
@@ -180,6 +181,27 @@ test('static server serves the UI, blocks traversal, 404s misses', async () => {
     assert.equal(m3.status, 200, 'vendored m3svelte bundle is served');
     assert.match(m3.headers.get('content-type') || '', /javascript/);
     assert.ok((await m3.text()).includes('mount'), 'bundle exports mount()');
+
+    // ETag revalidation: unchanged files answer 304 instead of re-sending.
+    const etag = js.headers.get('etag');
+    assert.ok(etag, 'static responses carry an ETag');
+    const reval = await fetch(base + '/api.js', { headers: { 'if-none-match': etag as string } });
+    assert.equal(reval.status, 304, 'matching If-None-Match → 304');
+    await reval.text();
+
+    // Gzip: text assets are served pre-compressed when the client accepts it.
+    const gz = await new Promise<{ encoding: string; body: Buffer }>((resolve, reject) => {
+      const req = http.get({ host: '127.0.0.1', port, path: '/m3svelte.js', headers: { 'accept-encoding': 'gzip' } }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c) => chunks.push(c as Buffer));
+        res.on('end', () => resolve({ encoding: String(res.headers['content-encoding'] || ''), body: Buffer.concat(chunks) }));
+      });
+      req.on('error', reject);
+    });
+    assert.equal(gz.encoding, 'gzip', 'bundle served gzipped');
+    assert.ok(gz.body[0] === 0x1f && gz.body[1] === 0x8b, 'gzip magic bytes');
+    assert.ok(gunzipSync(gz.body).toString('utf8').includes('mount'), 'gzipped bundle decompresses to the bundle');
+    assert.ok(gz.body.length < 400_000, `gzipped bundle far smaller than 1.3 MB (got ${gz.body.length})`);
 
     const missing = await fetch(base + '/nope.txt');
     assert.equal(missing.status, 404);
