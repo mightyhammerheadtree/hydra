@@ -7,8 +7,10 @@
 // service, or a manual `larpcode serve`) already embeds and serves the
 // exact desktop frontend, so larpview doesn't re-implement any of it:
 // its job is to find that server and hand the browser over to it.
-// GET /open — and any unknown path, for SPA deep links — 302-redirects
-// to the discovered service; the landing page at / auto-opens it too.
+// GET /open 302-redirects to the discovered service via a freshly
+// minted pairing code (/auth/connect/<code>), so the tab arrives signed
+// in instead of on the app's pairing screen; unknown paths (SPA deep
+// links) redirect directly, and the landing page at / auto-opens /open.
 // The browser ends up on LarpCode's own origin, so the desktop app and
 // the browser tab are simply two clients of the same server, syncing
 // live, with larpview itself spawning and storing nothing.
@@ -154,6 +156,34 @@ export async function probeService(svc: DiscoveredService, fetchImpl: typeof fet
 }
 
 /**
+ * Mint a single-use pairing code from the LarpCode server, using the
+ * registration password. Redeeming it in a browser (GET
+ * /auth/connect/<code>) sets the app's session cookie and redirects
+ * into the web UI — that's how a tab arrives already signed in,
+ * instead of landing on the app's pairing screen (a plain cross-origin
+ * redirect can't know the service password; the desktop shell injects
+ * it out-of-band, a browser tab cannot).
+ */
+export async function mintPairingCode(svc: DiscoveredService, fetchImpl: typeof fetch = fetch): Promise<string | null> {
+  try {
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (svc.password) {
+      headers.Authorization = 'Basic ' + Buffer.from(`opencode:${svc.password}`).toString('base64');
+    }
+    const res = await fetchImpl(`${svc.url}/api/pair`, {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(2000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null) as { code?: unknown } | null;
+    return typeof data?.code === 'string' && data.code ? data.code : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The live desktop service: the first registration (env file, then state
  * dirs) that verifies as LarpCode with its password. Registrations for
  * plain OpenCode, wrong/stale passwords, or unreachable servers are skipped.
@@ -252,11 +282,16 @@ export function startStaticServer(opts: { host?: string; port?: number; discover
       // Hand the browser to the discovered LarpCode service's own UI.
       // Loopback-only, like /discovery: the target URL comes from a local
       // registration file and must never be served to remote callers.
-      const redirectToService = async (suffix: string): Promise<boolean> => {
+      const redirectToService = async (suffix: string, pair = false): Promise<boolean> => {
         if (!loopback) return false;
         const found = await discoveryCached();
         if (!found) return false;
-        res.writeHead(302, { location: found.url + suffix, 'cache-control': 'no-store' });
+        let target = suffix;
+        if (pair) {
+          const code = await mintPairingCode(found);
+          if (code) target = '/auth/connect/' + encodeURIComponent(code);
+        }
+        res.writeHead(302, { location: found.url + target, 'cache-control': 'no-store' });
         res.end();
         return true;
       };
@@ -272,7 +307,7 @@ export function startStaticServer(opts: { host?: string; port?: number; discover
         return;
       }
       if (urlPath === '/open') {
-        if (await redirectToService('/')) return;
+        if (await redirectToService('/', true)) return;
         res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
         res.end('No running LarpCode service found. Start the LarpCode desktop app (or run `larpcode serve`), then try again.\n');
         return;

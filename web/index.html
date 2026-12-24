@@ -121,8 +121,12 @@
       statusEl.textContent = 'Found your LarpCode at ' + found.url + ' — opening…';
       statusEl.className = 'status ok';
       openBtn.classList.remove('disabled');
-      openBtn.href = found.url + '/';
-      setTimeout(() => { location.href = found.url + '/'; }, 350);
+      openBtn.href = '/open';
+      // Go through our own /open: it mints a pairing code server-side so
+      // the tab starts signed in. A bare redirect to the service would
+      // land on the app's pairing screen (the browser doesn't know the
+      // service password the desktop shell injects).
+      setTimeout(() => { location.href = '/open'; }, 350);
     } else {
       statusEl.textContent = 'No running LarpCode desktop service found on this machine.';
       statusEl.className = 'status err';
@@ -142,6 +146,19 @@
     if (res.status === 404) return 'not-larpcode';
     if (res.status === 401 || res.status === 403) return 'bad-creds';
     return 'larpcode';
+  }
+
+  async function mintCode(url, password) {
+    try {
+      const headers = {};
+      if (password) {
+        headers.Authorization = 'Basic ' + btoa(unescape(encodeURIComponent('opencode:' + password)));
+      }
+      const res = await fetch(new URL('/api/pair', url), { method: 'POST', headers });
+      if (!res.ok) return null;
+      const d = await res.json();
+      return typeof d?.code === 'string' && d.code ? d.code : null;
+    } catch { return null; }
   }
 
   let warnedFor = '';
@@ -165,9 +182,10 @@
     try {
       const verdict = await verify(url, pwInput.value);
       if (verdict === 'larpcode') {
+        const code = await mintCode(url, pwInput.value);
         identityEl.textContent = '✓ LarpCode server — opening…';
         identityEl.className = 'status ok';
-        setTimeout(() => openAt(url + '/'), 250);
+        setTimeout(() => openAt(code ? url + '/auth/connect/' + encodeURIComponent(code) : url + '/'), 250);
         return;
       }
       if (verdict === 'bad-creds') {

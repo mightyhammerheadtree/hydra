@@ -57,8 +57,11 @@ OpenCode install.
     LarpCode-only `/_larpcode/settings` route with the registration
     password — credentials alone can't distinguish LarpCode from
     OpenCode, since they share the protocol. Results are cached briefly.
-  - **`/open`** and unknown paths (SPA deep links like `/session/<id>`)
-    302-redirect to the discovered service, path/query preserved.
+  - **`/open`** 302-redirects to the discovered service via a freshly
+    minted pairing code (`/auth/connect/<code>`, minted with the
+    registration password), so the tab arrives already signed in
+    instead of on the app's pairing screen. Unknown paths (SPA deep
+    links like `/session/<id>`) redirect directly, path/query preserved.
   - **`/discovery`** returns the verified service for the landing page.
     Loopback-only and `no-store`: it carries the service password, so it
     is never exposed beyond your own machine and never cached.
