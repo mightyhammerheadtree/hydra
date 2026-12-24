@@ -86,25 +86,50 @@ export async function readRegistrationFile(file: string): Promise<DiscoveredServ
   }
 }
 
-/** Candidate LarpCode state directories that may hold a service registration. */
+/**
+ * Candidate LarpCode state directories that may hold a service
+ * registration (`service[-<channel>].json`). Covers, per platform:
+ * the desktop app (Electron userData = <appData>/ai.larpcode.desktop
+ * [.beta|.dev], registration under its xdg/state/opencode), the
+ * standalone CLI's default roots, and env overrides. Order only matters
+ * when several live LarpCode services exist: env/explicit first, then
+ * prod > beta > dev channels. (Strict identity probing in probeService
+ * rejects anything that isn't actually LarpCode, so extra candidates
+ * here are harmless.)
+ */
 export function discoveryDirs(extra: string[] = []): string[] {
   const dirs: string[] = [];
   const add = (d?: string): void => { if (d && !dirs.includes(d)) dirs.push(d); };
   for (const d of extra) add(d);
   const home = os.homedir();
+  if (process.env.LARPCODE_DESKTOP_XDG_ROOT) {
+    add(path.join(process.env.LARPCODE_DESKTOP_XDG_ROOT, 'state', 'opencode'));
+  }
   if (process.env.XDG_STATE_HOME) add(path.join(process.env.XDG_STATE_HOME, 'opencode'));
   add(path.join(home, '.local', 'state', 'opencode'));
+
+  // Electron appData root per platform (where userData lives).
+  const appDataBases: string[] = [];
   if (process.platform === 'win32') {
-    const appdata = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
-    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-    add(path.join(appdata, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
-    add(path.join(local, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
-    add(path.join(appdata, 'opencode'));
+    appDataBases.push(
+      process.env.APPDATA || path.join(home, 'AppData', 'Roaming'),
+      process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'),
+    );
+  } else if (process.platform === 'darwin') {
+    appDataBases.push(path.join(home, 'Library', 'Application Support'));
+  } else {
+    appDataBases.push(process.env.XDG_CONFIG_HOME || path.join(home, '.config'));
+  }
+  const channelIds = ['ai.larpcode.desktop', 'ai.larpcode.desktop.beta', 'ai.larpcode.desktop.dev'];
+  for (const base of appDataBases) {
+    for (const id of channelIds) add(path.join(base, id, 'xdg', 'state', 'opencode'));
+  }
+  // Last-resort legacy layouts (identity probing still gates these).
+  if (process.platform === 'win32') {
+    add(path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'opencode'));
   }
   if (process.platform === 'darwin') {
-    const lib = path.join(home, 'Library', 'Application Support');
-    add(path.join(lib, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
-    add(path.join(lib, 'opencode'));
+    add(path.join(home, 'Library', 'Application Support', 'opencode'));
   }
   return dirs;
 }

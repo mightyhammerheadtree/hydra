@@ -23,7 +23,7 @@ desktop service and opens it automatically. Or bookmark
 
 No setup, no credentials to paste: discovery reads the registration file
 the desktop app maintains, and the client signs itself in exactly as it
-does inside the desktop app.
+does inside the desktop app. Works on Windows, macOS and Linux — discovery covers each platform's desktop app-data directories across all channels, and `LARPVIEW_DISCOVERY_FILE` can point at a registration file anywhere else.
 
 ## Using the desktop app and larpview at the same time
 

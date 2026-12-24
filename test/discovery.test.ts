@@ -11,6 +11,7 @@ import {
   parseRegistration,
   discoverLarpcodeService,
   startStaticServer,
+  discoveryDirs,
 } from '../server.ts';
 
 async function deadPid(): Promise<number> {
@@ -161,5 +162,27 @@ test('discovery rejects opencode servers whose SPA fallback answers 200 HTML', a
   } finally {
     srv.close();
     plain.close();
+  }
+});
+
+test('discoveryDirs covers env overrides and every channel id', () => {
+  const saved = {
+    root: process.env.LARPCODE_DESKTOP_XDG_ROOT,
+    state: process.env.XDG_STATE_HOME,
+  };
+  try {
+    process.env.LARPCODE_DESKTOP_XDG_ROOT = '/tmp/xroot';
+    process.env.XDG_STATE_HOME = '/tmp/xstate';
+    const dirs = discoveryDirs();
+    assert.ok(dirs.includes(path.join('/tmp/xroot', 'state', 'opencode')), 'LARPCODE_DESKTOP_XDG_ROOT honored');
+    assert.ok(dirs.includes(path.join('/tmp/xstate', 'opencode')), 'XDG_STATE_HOME honored');
+    for (const id of ['ai.larpcode.desktop', 'ai.larpcode.desktop.beta', 'ai.larpcode.desktop.dev']) {
+      assert.ok(dirs.some((d) => d.includes(id)), `channel dir present on this platform: ${id}`);
+    }
+    assert.equal(new Set(dirs).size, dirs.length, 'no duplicate dirs');
+  } finally {
+    for (const [k, v] of [['LARPCODE_DESKTOP_XDG_ROOT', saved.root], ['XDG_STATE_HOME', saved.state]] as const) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
   }
 });
