@@ -1,10 +1,9 @@
-// larpview server tests — landing page, ETag/gzip static serving, traversal
-// guard, and the /open + deep-link redirects to the discovered LarpCode
-// service. No real LarpCode needed: a tiny fake stands in for it.
+// larpview server tests — the redirect server: root/open pairing handoff,
+// deep-link redirects, and the no-service response. /discovery behavior is
+// covered in discovery.test.ts. No real LarpCode needed: a tiny fake stands in.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { gunzipSync } from 'node:zlib';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,77 +44,24 @@ async function registrationDir(url: string): Promise<string> {
   return dir;
 }
 
-function rawGet(port: number, pathName: string, headers: Record<string, string>): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: Buffer }> {
-  return new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port, path: pathName, headers }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on('data', (c) => chunks.push(c as Buffer));
-      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }));
-    });
-    req.on('error', reject);
-  });
-}
-
-test('landing page is served at / with ETag revalidation and gzip', async () => {
-  const srv = await startStaticServer({ host: '127.0.0.1', port: 0, discoveryDirs: [await emptyDir()] });
-  const port = (srv.address() as { port: number }).port;
-  const base = `http://127.0.0.1:${port}`;
-  try {
-    const home = await fetch(base + '/');
-    assert.equal(home.status, 200);
-    assert.match(home.headers.get('content-type') || '', /text\/html/);
-    const homeText = await home.text();
-    assert.ok(homeText.includes('larpview'), 'landing page rendered');
-    assert.ok(homeText.includes('/discovery'), 'landing auto-opens the discovered service');
-
-    const etag = home.headers.get('etag');
-    assert.ok(etag, 'static responses carry an ETag');
-    const reval = await fetch(base + '/', { headers: { 'if-none-match': etag as string } });
-    assert.equal(reval.status, 304, 'matching If-None-Match → 304 (zero-byte revalidation)');
-    await reval.text();
-
-    const gz = await rawGet(port, '/', { 'accept-encoding': 'gzip' });
-    assert.equal(gz.status, 200);
-    assert.equal(gz.headers['content-encoding'], 'gzip', 'landing served gzipped');
-    assert.ok(gunzipSync(gz.body).toString('utf8').includes('larpview'), 'gzipped landing decompresses');
-  } finally {
-    srv.close();
-  }
-});
-
-test('traversal blocked; misses 404 when no service is discovered', async () => {
-  const srv = await startStaticServer({ host: '127.0.0.1', port: 0, discoveryDirs: [await emptyDir()] });
-  const port = (srv.address() as { port: number }).port;
-  try {
-    const missing = await rawGet(port, '/nope.txt', {});
-    assert.equal(missing.status, 404);
-
-    const traversal = await rawGet(port, '/..%2Fserver.ts', {});
-    assert.ok(traversal.status === 403 || traversal.status === 404, `traversal blocked (got ${traversal.status})`);
-
-    const badEncoding = await rawGet(port, '/%E0%A4%A', {});
-    assert.equal(badEncoding.status, 400, 'malformed percent-encoding → 400');
-  } finally {
-    srv.close();
-  }
-});
-
-test('/open redirects to the discovered LarpCode service', async () => {
+test('/ and /open redirect through pairing to the discovered service', async () => {
   const fake = await fakeLarpcode();
   const srv = await startStaticServer({ host: '127.0.0.1', port: 0, discoveryDirs: [await registrationDir(fake.url)] });
   const port = (srv.address() as { port: number }).port;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/open`, { redirect: 'manual' });
-    assert.equal(res.status, 302);
-    assert.equal(res.headers.get('location'), fake.url + '/auth/connect/pair123', 'redirects through pairing so the tab arrives signed in');
-    await res.text();
+    for (const p of ['/', '/open']) {
+      const res = await fetch(`http://127.0.0.1:${port}${p}`, { redirect: 'manual' });
+      assert.equal(res.status, 302, `${p} redirects`);
+      assert.equal(res.headers.get('location'), fake.url + '/auth/connect/pair123', `${p} pairs so the tab arrives signed in`);
+      await res.text();
+    }
   } finally {
     srv.close();
     fake.close();
   }
 });
 
-test('/open falls back to the service root when pairing mint fails', async () => {
+test('falls back to the service root when pairing mint fails', async () => {
   const fake = await fakeLarpcode({ pairCode: null });
   const srv = await startStaticServer({ host: '127.0.0.1', port: 0, discoveryDirs: [await registrationDir(fake.url)] });
   const port = (srv.address() as { port: number }).port;
@@ -145,14 +91,16 @@ test('SPA deep links redirect preserving path and query', async () => {
   }
 });
 
-test('/open 404s (with guidance) when nothing is discovered', async () => {
+test('no discovered service → 404 guidance for /, /open and deep links', async () => {
   const srv = await startStaticServer({ host: '127.0.0.1', port: 0, discoveryDirs: [await emptyDir()] });
   const port = (srv.address() as { port: number }).port;
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/open`, { redirect: 'manual' });
-    assert.equal(res.status, 404);
-    assert.match(await res.text(), /No running LarpCode service found/);
-    assert.equal(res.headers.get('cache-control'), 'no-store', 'redirect target is re-discovered every time');
+    for (const p of ['/', '/open', '/session/ses_abc']) {
+      const res = await fetch(`http://127.0.0.1:${port}${p}`, { redirect: 'manual' });
+      assert.equal(res.status, 404, `${p} 404s`);
+      assert.match(await res.text(), /No running LarpCode service found/);
+      assert.equal(res.headers.get('cache-control'), 'no-store', 'target is re-discovered on every request');
+    }
   } finally {
     srv.close();
   }

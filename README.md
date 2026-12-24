@@ -19,13 +19,14 @@ cd larpview
 npm start
 ```
 
-Then open <http://127.0.0.1:3100/> — it redirects straight into LarpCode,
-signed in. Bookmark <http://127.0.0.1:3100/open> to skip the landing page.
+Then open <http://127.0.0.1:3100/> — it finds your LarpCode service and
+redirects straight into it, signed in (`/open` does the same thing).
 
-No `npm install` needed to run (zero runtime dependencies). If nothing is
-found, the page says so: start the LarpCode desktop app (or
-`larpcode serve`) and reload. You can also enter a server URL + password
-on the landing page; it identity-checks the target before opening.
+No `npm install` needed to run (zero runtime dependencies). If nothing
+is found you'll get a short "no service found" message: start the
+LarpCode desktop app (or `larpcode serve`) and reload. For a manually
+started `larpcode serve`, just open its URL directly in your browser
+(e.g. <http://127.0.0.1:4096>) and sign in there.
 
 Options: `node server.ts --host 127.0.0.1 --port 3100` (defaults shown).
 
@@ -41,8 +42,7 @@ Options: `node server.ts --host 127.0.0.1 --port 3100` (defaults shown).
   `larpcode serve` use different data directories and may hold different
   sessions. Discovery always prefers the desktop service.
 - **Security.** Discovery (which holds the service password) only works
-  when bound to loopback. Keep the default bind; the manual form still
-  works for other setups.
+  when bound to loopback. Keep the default bind.
 
 ## How it works
 
@@ -52,11 +52,10 @@ Options: `node server.ts --host 127.0.0.1 --port 3100` (defaults shown).
   alive, and verifies LarpCode identity via its JSON settings payload
   (OpenCode shares the protocol and answers unknown paths with an HTML
   200, so status/credentials alone can't distinguish them).
-- `/open` mints a single-use pairing code with the registration
-  password and redirects through `/auth/connect/<code>` — the tab
-  arrives signed in. Unknown paths (SPA deep links) redirect directly.
-- `web/index.html` — the landing page: auto-opens the client, plus the
-  manual server form. After the redirect, the tab talks only to LarpCode.
+- `/` and `/open` mint a single-use pairing code with the registration
+  password and redirect through `/auth/connect/<code>` — the tab
+  arrives signed in. Other paths (SPA deep links) redirect directly.
+  After the redirect, the tab talks only to LarpCode.
 
 Works on Windows, macOS and Linux.
 

@@ -102,8 +102,10 @@ test('/discovery serves validated credentials on loopback, hides them off-loopba
     const res2 = await fetch(`http://127.0.0.1:${(wide.address() as { port: number }).port}/discovery`);
     assert.equal(res2.status, 404, 'non-loopback bind must not expose discovery');
 
-    const page = await fetch(`http://127.0.0.1:${(loop.address() as { port: number }).port}/`);
-    assert.equal(page.status, 200, 'static serving unaffected');
+    const page = await fetch(`http://127.0.0.1:${(loop.address() as { port: number }).port}/`, { redirect: 'manual' });
+    assert.equal(page.status, 302, 'root redirects to the discovered service');
+    assert.equal(page.headers.get('location'), fake.url + '/');
+    await page.text();
   } finally {
     loop.close();
     wide.close();
