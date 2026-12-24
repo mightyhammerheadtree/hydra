@@ -486,13 +486,10 @@
     if (!cookieTimer) cookieTimer = setTimeout(flushCookies, 250);
   }
 
-  try {
-    var cd = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie') ||
-      Object.getOwnPropertyDescriptor(HTMLDocument.prototype, 'cookie');
-    if (cd && cd.set) {
-      Object.defineProperty(Document.prototype, 'cookie', {
-        get: function () { return cookieStr; },
-        set: function (v) {
+  function hydraCookieDescriptor() {
+    return {
+      get: function () { return cookieStr; },
+      set: function (v) {
           try {
             var pair = String(v).split(';')[0];
             var eq = pair.indexOf('=');
@@ -508,9 +505,27 @@
             }
           } catch (e) { /* ignore */ }
           queueCookie(v);
-        },
-        configurable: true,
-      });
+      },
+      configurable: true,
+    };
+  }
+  // Install on Document.prototype (normal case). If an engine refuses
+  // that — or a page script still hits the native accessor and throws
+  // the opaque-origin SecurityError — fall back to defining the
+  // property on the document instance itself, so site code reading
+  // document.cookie never throws.
+  try {
+    var cd = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie') ||
+      Object.getOwnPropertyDescriptor(HTMLDocument.prototype, 'cookie');
+    if (cd && cd.set) {
+      Object.defineProperty(Document.prototype, 'cookie', hydraCookieDescriptor());
+    }
+  } catch (e) { /* fall through to the instance install */ }
+  try {
+    var stillThrows = false;
+    try { void document.cookie; } catch (e) { stillThrows = true; }
+    if (stillThrows) {
+      Object.defineProperty(document, 'cookie', hydraCookieDescriptor());
     }
   } catch (e) { /* ignore */ }
 

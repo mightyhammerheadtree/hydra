@@ -873,6 +873,20 @@ impl Reactor {
             if is_stripped_res(&lk) {
                 continue;
             }
+            if lk == "permissions-policy" {
+                // Chromium dropped interest-cohort (FLoC); passing it
+                // through makes Edge log an unrecognized-feature error
+                // on every proxied page. Strip just that directive.
+                let clean: Vec<&str> = v
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("interest-cohort"))
+                    .collect();
+                if !clean.is_empty() {
+                    out.push_str(&format!("{}: {}\r\n", k, clean.join(", ")));
+                }
+                continue;
+            }
             if rewrite != 0 && (lk == "content-length" || lk == "content-encoding") {
                 continue;
             }
@@ -1283,7 +1297,7 @@ impl Reactor {
             .and_then(|s| cookies_for(s, &target.hostname, &target.path, target.secure))
             .unwrap_or_default();
         let out_bytes: Vec<u8> = if rewrite == 1 {
-            rewrite_html(&body_buf, &target, &sid, &js_json_string(&cookie_str))
+            rewrite_html(&body_buf, &target, &sid, &js_json_string(&cookie_str), &self.assets_inject)
         } else {
             rewrite_css(&body_buf, &target, &sid)
         };

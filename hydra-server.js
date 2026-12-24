@@ -1255,8 +1255,7 @@ function errorPage(res, code, message, targetUrl) {
   res.end(html);
 }
 
-function cssRewrite(buf, target, sid) {
-  let str = buf.toString('utf8');
+function cssTextRewrite(str, target, sid) {
   str = str.replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi, (m, q, u) => {
     try {
       if (/^(data:|blob:|#)/i.test(u)) return m;
@@ -1276,7 +1275,32 @@ function cssRewrite(buf, target, sid) {
     } catch (e) { /* keep */ }
     return m;
   });
-  return Buffer.from(str, 'utf8');
+  return str;
+}
+
+function cssRewrite(buf, target, sid) {
+  return Buffer.from(cssTextRewrite(buf.toString('utf8'), target, sid), 'utf8');
+}
+
+// Source for the inline injector embedded into every rewritten HTML page.
+// Inlining (instead of only <script src="/inject.js">) guarantees the
+// rewriter runs before any page script even if the separate request
+// fails (asset not deployed next to the server, stale cached 404, ...).
+// Falls back to null -> caller emits the external tag as before.
+let injectInlineCache = undefined; // undefined=unresolved, null=unavailable
+function getInlineInjectSource() {
+  if (assetInject) return typeof assetInject === 'string' ? assetInject : assetInject.toString('utf8');
+  if (injectInlineCache !== undefined) return injectInlineCache;
+  const tries = [path.join(DIR, 'inject.js')];
+  try { tries.push(path.join(process.cwd(), 'inject.js')); } catch (e) { /* ignore */ }
+  for (const p of tries) {
+    try {
+      const src = fs.readFileSync(p, 'utf8');
+      if (src) { injectInlineCache = src; return src; }
+    } catch (e) { /* next */ }
+  }
+  injectInlineCache = null;
+  return null;
 }
 
 function rewriteAttrValue(val, target, sid) {
@@ -1327,9 +1351,9 @@ function htmlRewrite(buf, target, sid, session) {
   // fetches (<link>, <script type=module>, <img>, no-JS pages) go through
   // the proxy even before inject.js runs
   str = str.replace(
-    /(\s(?:src|href|action|formaction|poster|background|data)\s*=\s*)("([^"]*)"|'([^']*)')/gi,
-    (whole, pre, q, dq, sq) => {
-      const val = dq !== undefined ? dq : sq;
+    /(\s(?:src|href|action|formaction|poster|background|data)\s*=\s*)("([^"]*)"|'([^']*)'|([^\s"'`<>=]+))/gi,
+    (whole, pre, q, dq, sq, uq) => {
+      const val = dq !== undefined ? dq : (sq !== undefined ? sq : uq);
       if (val === undefined) return whole;
       const nv = rewriteAttrValue(val, target, sid);
       if (nv === val) return whole;
@@ -1346,6 +1370,15 @@ function htmlRewrite(buf, target, sid, session) {
       return pre + '"' + nv.replace(/"/g, '&quot;') + '"';
     }
   );
+  // inline <style> elements: url()/@import inside them are not
+  // attributes, so the passes above miss them. Unrewritten root-relative
+  // font/image URLs would resolve against the Hydra backend origin and
+  // 404 (and <link rel=preload> copies would never be "used").
+  str = str.replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (m, inner) => {
+    if (!inner || (inner.indexOf('url(') === -1 && inner.indexOf('@import') === -1)) return m;
+    const open = m.slice(0, m.indexOf('>') + 1);
+    return open + cssTextRewrite(inner, target, sid) + '</style>';
+  });
   // meta refresh
   str = str.replace(/<meta[^>]+http-equiv\s*=\s*['"]?refresh['"]?[^>]*>/gi, (tag) => {
     const cM = /content\s*=\s*(['"])(.*?)\1/i.exec(tag);
@@ -1359,8 +1392,11 @@ function htmlRewrite(buf, target, sid, session) {
   });
   // inject the rewriter before any page script runs
   const cookieStr = (session ? cookiesFor(session, target) : '') || '';
-  const inject = '<script>window.__HYDRA_COOKIES=' + JSON.stringify(cookieStr) + ';</script>' +
-    '<script src="/inject.js"></script>';
+  const cookieScript = '<script>window.__HYDRA_COOKIES=' + JSON.stringify(cookieStr) + ';</script>';
+  const inlineSrc = getInlineInjectSource();
+  const inject = inlineSrc
+    ? cookieScript + '<script>' + inlineSrc.replace(/<\/script/gi, '<\\/script') + '</script>'
+    : cookieScript + '<script src="/inject.js"></script>';
   if (/<head[^>]*>/i.test(str)) {
     str = str.replace(/<head[^>]*>/i, (m) => m + inject);
   } else if (/<html[^>]*>/i.test(str)) {
@@ -1369,6 +1405,16 @@ function htmlRewrite(buf, target, sid, session) {
     str = inject + str;
   }
   return Buffer.from(str, 'utf8');
+}
+
+// Drop directives Chromium no longer recognizes (interest-cohort was
+// removed with FLoC; Edge logs an "Unrecognized feature" error for it on
+// every proxied page that sends the usual DDG/Google header). Keep the
+// rest of the policy intact.
+function sanitizePermissionsPolicy(v) {
+  if (!v) return '';
+  return String(v).split(',').map((s) => s.trim())
+    .filter((s) => s && !/^interest-cohort\b/i.test(s)).join(', ');
 }
 
 function handleUpstream(req, res, sid, session, target, upRes) {
@@ -1392,6 +1438,11 @@ function handleUpstream(req, res, sid, session, target, upRes) {
   for (const [k, v] of Object.entries(upRes.headers)) {
     const lk = k.toLowerCase();
     if (RES_STRIP.has(lk)) continue;
+    if (lk === 'permissions-policy') {
+      const clean = sanitizePermissionsPolicy(v);
+      if (clean) outHeaders[k] = clean;
+      continue;
+    }
     if (rewritable && (lk === 'content-length' || lk === 'content-encoding')) continue;
     if (lk === 'location' && status >= 300 && status < 400) {
       try {
@@ -1570,7 +1621,7 @@ function route(req, res) {
       res.writeHead(200, Object.assign({ 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'no-store' }, CORS_HEADERS));
       return res.end(assetInject);
     }
-    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.writeHead(404, Object.assign({ 'content-type': 'text/plain', 'cache-control': 'no-store' }, CORS_HEADERS));
     return res.end('inject.js missing');
   }
 
@@ -1717,6 +1768,9 @@ function onUpgrade(req, socket, head) {
 
 function startHydraServer(port, host) {
   loadAssets();
+  if (!assetInject) {
+    console.warn('[hydra] WARNING: inject.js not found next to hydra-server.js — proxied pages will fall back to an external /inject.js request (likely 404). Put inject.js in the same directory as hydra-server.js.');
+  }
   const server = http.createServer((req, res) => {
     try { route(req, res); }
     catch (e) {
@@ -1766,7 +1820,7 @@ module.exports = {
   // pure helpers shared with the Bun-native edge
   parseSetCookie, domainMatches, storeDocumentCookies,
   extractTargetFromProxyURL, proxyPath, escapeHtml, rewriteRefreshHeader,
-  errorPage, cssRewrite, rewriteAttrValue, rewriteSrcsetValue, htmlRewrite,
+  errorPage, cssRewrite, cssTextRewrite, sanitizePermissionsPolicy, rewriteAttrValue, rewriteSrcsetValue, htmlRewrite,
   VERSION, REQ_STRIP, RES_STRIP,
   // destination policy / admission helpers (shared with the Bun edge)
   isDeniedIp, validHost, denyPrivateEnabled, maxStreamsPerConn, policyLookup, lookupUdpTarget, keyEquals,

@@ -576,6 +576,11 @@ async function serveFetch(req, sid, target) {
   for (const [k, v] of up.headers) {
     const lk = k.toLowerCase();
     if (HYDRA.RES_STRIP.has(lk)) continue;
+    if (lk === 'permissions-policy') {
+      const clean = HYDRA.sanitizePermissionsPolicy ? HYDRA.sanitizePermissionsPolicy(v) : v;
+      if (clean) outHeaders.set(k, clean);
+      continue;
+    }
     if (lk === 'content-length' || lk === 'transfer-encoding' || lk === 'content-encoding') continue;
     if (lk === 'location' && up.status >= 300 && up.status < 400) {
       try { outHeaders.set('Location', HYDRA.proxyPath(sid, new URL(v, u).href)); continue; } catch (e) { /* keep */ }

@@ -343,15 +343,30 @@ fn scan_attr(b: &[u8], mut i: usize) -> (Option<Attr>, usize, bool /* hit tag en
     (Some(Attr { name, quote: 0, value: Vec::new(), raw }), i, b.get(i) == Some(&b'>'))
 }
 
+fn contains_close_script(hay: &[u8]) -> bool {
+    let needle: &[u8] = b"</script";
+    hay.windows(needle.len()).any(|w| eq_ignore_case(w, needle))
+}
+
 /// Rewrite HTML. `cookies_json` is the JSON-encoded cookie header string
-/// injected for inject.js.
-pub fn rewrite_html(input: &[u8], target: &Url, sid: &str, cookies_json: &str) -> Vec<u8> {
+/// injected for inject.js. `inject_js` is inlined into the page when
+/// non-empty (and free of `</script`), so the rewriter is installed
+/// before any page script runs without a separate request; otherwise
+/// the external `/inject.js` tag is emitted as a fallback.
+pub fn rewrite_html(input: &[u8], target: &Url, sid: &str, cookies_json: &str, inject_js: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(input.len() + 256);
-    let inject: Vec<u8> = format!(
-        "<script>window.__HYDRA_COOKIES={};</script><script src=\"/inject.js\"></script>",
-        cookies_json
-    )
-    .into_bytes();
+    let inject: Vec<u8> = {
+        let cookie = format!("<script>window.__HYDRA_COOKIES={};</script>", cookies_json);
+        if inject_js.is_empty() || contains_close_script(inject_js) {
+            format!("{}<script src=\"/inject.js\"></script>", cookie).into_bytes()
+        } else {
+            let mut v = cookie.into_bytes();
+            v.extend_from_slice(b"<script>");
+            v.extend_from_slice(inject_js);
+            v.extend_from_slice(b"</script>");
+            v
+        }
+    };
     let mut injected = false;
     let mut html_out_pos: Option<usize> = None;
     let mut b = input;
@@ -533,7 +548,14 @@ pub fn rewrite_html(input: &[u8], target: &Url, sid: &str, cookies_json: &str) -
                 k += 1;
             }
             let end = found.unwrap_or(b.len());
-            out.extend_from_slice(&b[pos..end]);
+            if eq_ignore_case(&tag_name, b"style") {
+                // Inline <style>: rewrite url()/@import like external
+                // CSS, otherwise root-relative fonts/images resolve
+                // against the backend origin and 404.
+                out.extend_from_slice(&rewrite_css(&b[pos..end], target, sid));
+            } else {
+                out.extend_from_slice(&b[pos..end]);
+            }
             pos = end;
         }
     }
