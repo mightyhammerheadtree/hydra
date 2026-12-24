@@ -48,7 +48,7 @@ The server uses a self-signed certificate pinned by hash
   <div class="row"><label>Port</label><input id="udpPort" value="9999"></div>
   <div class="row"><label>Payload</label><input id="udpPayload" value="ping-udp"></div>
   <button id="udpGo">Send datagram via WTWS</button>
-  <pre id="udpOut">(reply appears here — needs a UDP echo server on that port)</pre>
+  <pre id="udpOut">(reply appears here — needs a UDP echo server on that port; run: node wtws/udp-echo.mjs 9999)</pre>
 </fieldset>
 
 <script>
