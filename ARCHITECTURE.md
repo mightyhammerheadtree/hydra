@@ -344,3 +344,86 @@ bet.
 5. **First target device class:** phones on LAN http (protect the inject
    path at all costs) vs. phones on mobile data/CGNAT (prioritize the
    WebRTC phase)?
+
+---
+
+## 7. Simpler alternatives surveyed (late 2026) — and Architecture E
+
+Question asked after §3: is there a bleeding-edge technology that gives
+Pulsar-style embeddability *simply* — one thing, no transport zoo — for
+Unity-in-browser multiplayer, Scramjet/0k-style browsing, and
+filter-friendly tunneling, while staying secure for the host?
+
+Findings (browser support as of late 2026):
+
+- **WebTransport (HTTP/3 + QUIC)** — now Baseline: Chrome 97+, Edge,
+  Firefox 114+, Safari 26.4+ (March 2026), ~92% of users. One connection
+  carries many reliable streams *and* unreliable datagrams (UDP-style,
+  ideal for game packets), with no cross-stream head-of-line blocking,
+  TLS 1.3 built in, and QUIC **connection migration** (survives
+  Wi-Fi→LTE handover — uniquely good for arbitrary devices). Caveats:
+  secure context + publicly-trusted cert required (mkcert needs
+  per-browser dev flags); UDP is blocked on many school/corporate
+  networks, so a fallback is mandatory; the IETF drafts are still in
+  Working Group Last Call, so wire revisions can break server libs;
+  servers need a QUIC stack (quiche/quic-go/aioquic) — there is no
+  zero-dependency Node/Rust builtin.
+- **MASQUE (CONNECT-UDP et al., RFC 9298)** — the standardized
+  "proxy UDP/TCP over ordinary HTTPS" suite; Cloudflare runs it at scale
+  (WARP default since Dec 2024; Privacy Proxy product). But browsers do
+  not expose MASQUE to web pages — for browser apps the API surface *is*
+  WebTransport. MASQUE is where the protocols are heading (and a native
+  Hydra client could speak it), not a browser transport today.
+- **Fetch streaming (bidirectional `fetch` bodies)** — conceptually the
+  simplest transport imaginable: plain HTTPS requests any CDN/worker can
+  carry. Chrome ships it; Firefox enabled it by default in v162
+  (Dec 2026); Safari support is still in preview (27.3). Not Baseline
+  yet — a *future* universal fallback, not today's primary.
+- **WebRTC Direct (Pulsar's trick)** — simplest *addressing* (bare IP or
+  code, no domain/cert for the transport), NAT-friendly. But
+  `RTCPeerConnection` needs a secure context, UDP is blockable, TURN is
+  needed for symmetric NAT, and the server needs a DTLS/SCTP stack.
+- **Plain WebSocket (`wss://` on 443)** — boring, universal (browsers,
+  service workers, Unity WebGL, CDNs, reverse proxies), looks like
+  ordinary HTTPS traffic, zero exotic server deps. Weaknesses: TCP
+  head-of-line blocking (bad for game datagrams), needs a reachable
+  TCP host:port (the CGNAT problem).
+
+Conclusion: no single new technology wins everywhere yet — but the
+*combination* can be much simpler than Architecture D's transport zoo,
+because WebTransport (2026) covers the datagram cases that previously
+forced WebRTC, and WebSocket covers everything else. WebRTC-Direct
+demotes from co-primary to optional rescue transport.
+
+### Architecture E — Boring core, smart edges (simplification of D)
+
+- **Mandatory**: one endpoint, `wss://<host>/hydra` (443 behind any
+  reverse proxy/CDN, or direct on a LAN), carrying Hydra frames.
+  Everything else is an opportunistic upgrade.
+- **Client**: one static JS file (the `read/pulsar.js` pattern) used by
+  the demo page, embedders' sites, and Unity WebGL alike. Transport
+  selection by feature-detection + racing with cooldowns:
+  WebTransport (if present and UDP works) → WebSocket → (later,
+  optionally) WebRTC code-addressed rescue. Browsing mode: optional
+  service-worker module in the same file, transport-agnostic socket
+  factory (the Scramjet/libcurl pattern); inject mode remains the
+  insecure-origin fallback.
+- **Optional modules, never load-bearing**: a WebTransport server
+  (quiche-based Rust module or Node QUIC lib) for datagrams/migration;
+  a WebRTC rescue server (werift/Deno module). The zero-dependency
+  WS core always works without them.
+- **Host-privacy kit** (the "secure and private for *me*" requirement):
+  per-client revocable tokens (hashed at rest, bootstrapped in-band
+  after the TLS handshake — not a shared `?key=` in URLs/logs);
+  a `--public` preset bundling `--deny-private`, connection/stream
+  caps, abuse-port blocks (SMTP etc.), rate limits, and
+  **no destination logging by default**; run the relay on a cheap VPS
+  so your home IP is never exposed to clients; TLS everywhere so
+  tokens and destinations are hidden from network observers.
+
+E is D with the phases reordered by simplicity: WebSocket + static
+client + SW-optional first (today's tech), WebTransport as the first
+upgrade (now Baseline), WebRTC only as the CGNAT rescue. If only one
+thing gets built beyond the current server, it should be the static
+single-file client + `wss` endpoint — that alone matches Pulsar's
+embeddability for the majority of networks.
