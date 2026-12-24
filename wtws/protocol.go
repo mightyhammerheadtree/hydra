@@ -12,7 +12,8 @@
 //	server → client: ASSOC_REPLY  [0x02][assocId u8][status u8][u16 msgLen][msg?]
 //	client → server: RELEASE      [0x03][assocId u8]
 //
-// where hostPort = [u16 hostLen][host bytes][u16 port BE].
+// where hostPort = [u16 hostLen][host bytes][u16 port BE] and error
+// messages in replies are truncated to 512 bytes (matching wtws.js).
 //
 // Every later bidi stream is one TCP connection:
 //
@@ -23,7 +24,11 @@
 // UDP payloads ride QUIC datagrams: [assocId u8][payload...], both ways.
 // A session with no datagram support (HTTP/2 fallback) gets an error on
 // ASSOCIATE — UDP-over-WTWS requires QUIC datagrams in v1.
-package main
+//
+// This implementation is byte-compatible with the JavaScript reference
+// (wtws/server.mjs + wtws/session.mjs + wtws/client/wtws.js): a browser
+// client works against either server unchanged.
+package wtws
 
 import (
 	"encoding/binary"
@@ -46,10 +51,16 @@ const (
 	statusErr = 0x01
 )
 
-const maxTokenLen = 4096
-const maxHostLen = 1024
+const (
+	maxTokenLen = 4096
+	maxHostLen  = 1024
+	maxErrMsg   = 512 // error message truncation in status replies (wtws.js parity)
+)
 
 var errDenied = errors.New("destination denied by --deny-private policy")
+
+// ProtocolName is the WTWS protocol identifier.
+const ProtocolName = "wtws/1"
 
 func writeAll(w io.Writer, b []byte) error {
 	for len(b) > 0 {
@@ -87,6 +98,12 @@ func readU16(r io.Reader) (uint16, error) {
 	return binary.BigEndian.Uint16(b), nil
 }
 
+func appendU16(b []byte, v uint16) []byte {
+	var tmp [2]byte
+	binary.BigEndian.PutUint16(tmp[:], v)
+	return append(b, tmp[:]...)
+}
+
 func writeHostPort(w io.Writer, host string, port uint16) error {
 	if len(host) > maxHostLen {
 		return fmt.Errorf("host too long")
@@ -119,7 +136,35 @@ func readHostPort(r io.Reader) (string, uint16, error) {
 	return string(hb), port, nil
 }
 
-// --- control stream frames -------------------------------------------------
+// --- status replies ---------------------------------------------------------
+
+func truncateMsg(msg string) string {
+	if len(msg) > maxErrMsg {
+		return msg[:maxErrMsg]
+	}
+	return msg
+}
+
+// writeStatusFrame writes [type][status][u16 msgLen][msg?] (HELLO_REPLY form).
+func writeStatusFrame(w io.Writer, frameType byte, ok bool, msg string) error {
+	status := byte(statusOK)
+	if !ok {
+		status = statusErr
+	} else {
+		msg = ""
+	}
+	msg = truncateMsg(msg)
+	head := appendU16([]byte{frameType, status}, uint16(len(msg)))
+	if err := writeAll(w, head); err != nil {
+		return err
+	}
+	if len(msg) > 0 {
+		return writeAll(w, []byte(msg))
+	}
+	return nil
+}
+
+// --- control stream frames --------------------------------------------------
 
 func readHello(r io.Reader) (string, error) {
 	t, err := readExact(r, 1)
@@ -144,16 +189,7 @@ func readHello(r io.Reader) (string, error) {
 }
 
 func writeHelloReply(w io.Writer, ok bool, msg string) error {
-	status := byte(statusOK)
-	if !ok {
-		status = statusErr
-	} else {
-		msg = ""
-	}
-	if err := writeAll(w, []byte{frameHelloReply, status}); err != nil {
-		return err
-	}
-	return writeU16(w, uint16(len(msg)))
+	return writeStatusFrame(w, frameHelloReply, ok, msg)
 }
 
 func readAssociatePayload(r io.Reader) (byte, string, uint16, error) {
@@ -172,13 +208,25 @@ func writeAssociateReply(w io.Writer, id byte, ok bool, msg string) error {
 	} else {
 		msg = ""
 	}
-	if err := writeAll(w, []byte{frameAssociateRepl, id, status}); err != nil {
+	msg = truncateMsg(msg)
+	head := appendU16([]byte{frameAssociateRepl, id, status}, uint16(len(msg)))
+	if err := writeAll(w, head); err != nil {
 		return err
 	}
-	return writeU16(w, uint16(len(msg)))
+	if len(msg) > 0 {
+		return writeAll(w, []byte(msg))
+	}
+	return nil
 }
 
-// --- TCP stream frames -----------------------------------------------------
+// --- TCP stream frames ------------------------------------------------------
+
+// ReadConnectHeader reads the CONNECT frame that begins every TCP stream
+// and returns the requested destination. Exported for embedders building
+// custom stream handlers.
+func ReadConnectHeader(r io.Reader) (host string, port uint16, err error) {
+	return readConnect(r)
+}
 
 func readConnect(r io.Reader) (string, uint16, error) {
 	t, err := readExact(r, 1)
@@ -189,6 +237,14 @@ func readConnect(r io.Reader) (string, uint16, error) {
 		return "", 0, fmt.Errorf("expected CONNECT frame (0x%02x), got 0x%02x", frameConnect, t[0])
 	}
 	return readHostPort(r)
+}
+
+// WriteConnectHeader writes a CONNECT frame (client side / embedders).
+func WriteConnectHeader(w io.Writer, host string, port uint16) error {
+	if err := writeAll(w, []byte{frameConnect}); err != nil {
+		return err
+	}
+	return writeHostPort(w, host, port)
 }
 
 // --- datagrams --------------------------------------------------------------
