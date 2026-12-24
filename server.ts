@@ -3,27 +3,19 @@
 //
 //   node server.ts [--host 127.0.0.1] [--port 3100]
 //
-// Zero required flags. The LarpCode server (the desktop app's managed
-// service, or a manual `larpcode serve`) already embeds and serves the
-// exact desktop frontend, so larpview doesn't re-implement any of it:
-// its job is to find that server and hand the browser over to it.
-// GET /open 302-redirects to the discovered service via a freshly
-// minted pairing code (/auth/connect/<code>), so the tab arrives signed
-// in instead of on the app's pairing screen; unknown paths (SPA deep
-// links) redirect directly, and the landing page at / auto-opens /open.
-// The browser ends up on LarpCode's own origin, so the desktop app and
-// the browser tab are simply two clients of the same server, syncing
-// live, with larpview itself spawning and storing nothing.
+// The LarpCode server (desktop service or `larpcode serve`) already
+// serves the exact desktop frontend, so larpview only finds it and
+// hands the browser over: GET /open 302s through a freshly minted
+// pairing code (/auth/connect/<code>) so the tab arrives signed in;
+// unknown paths (SPA deep links) redirect directly. The browser ends
+// up on LarpCode's origin — desktop and tab are two clients of one
+// server; larpview spawns and stores nothing.
 //
-// Auto-discovery: the desktop app records {url, password, pid} in a
-// registration file under its state directory. When bound to loopback,
-// this server reads that file (see discoverLarpcodeService), verifies
-// the endpoint really is LarpCode (probeService checks the LarpCode-only
-// /_larpcode/settings route — OpenCode speaks the same /api/* protocol
-// and must not win auto-discovery), and exposes it at GET /discovery.
-// Override the search with LARPVIEW_DISCOVERY_FILE=<registration json>.
-// Everything else is static files from web/ (just the landing page now)
-// with ETag revalidation and gzip.
+// Discovery (loopback bind only): reads the desktop's registration
+// file, verifies the endpoint really is LarpCode (probeService
+// requires the JSON payload of the LarpCode-only /_larpcode/settings
+// route), exposes it at GET /discovery. Override the search with
+// LARPVIEW_DISCOVERY_FILE. Static files served with ETag + gzip.
 //
 // Runs directly on Node ≥ 22.18 (built-in type stripping); no build step.
 import http from 'node:http';
@@ -86,25 +78,50 @@ export async function readRegistrationFile(file: string): Promise<DiscoveredServ
   }
 }
 
-/** Candidate LarpCode state directories that may hold a service registration. */
+/**
+ * Candidate LarpCode state directories that may hold a service
+ * registration (`service[-<channel>].json`). Covers, per platform:
+ * the desktop app (Electron userData = <appData>/ai.larpcode.desktop
+ * [.beta|.dev], registration under its xdg/state/opencode), the
+ * standalone CLI's default roots, and env overrides. Order only matters
+ * when several live LarpCode services exist: env/explicit first, then
+ * prod > beta > dev channels. (Strict identity probing in probeService
+ * rejects anything that isn't actually LarpCode, so extra candidates
+ * here are harmless.)
+ */
 export function discoveryDirs(extra: string[] = []): string[] {
   const dirs: string[] = [];
   const add = (d?: string): void => { if (d && !dirs.includes(d)) dirs.push(d); };
   for (const d of extra) add(d);
   const home = os.homedir();
+  if (process.env.LARPCODE_DESKTOP_XDG_ROOT) {
+    add(path.join(process.env.LARPCODE_DESKTOP_XDG_ROOT, 'state', 'opencode'));
+  }
   if (process.env.XDG_STATE_HOME) add(path.join(process.env.XDG_STATE_HOME, 'opencode'));
   add(path.join(home, '.local', 'state', 'opencode'));
+
+  // Electron appData root per platform (where userData lives).
+  const appDataBases: string[] = [];
   if (process.platform === 'win32') {
-    const appdata = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
-    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-    add(path.join(appdata, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
-    add(path.join(local, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
-    add(path.join(appdata, 'opencode'));
+    appDataBases.push(
+      process.env.APPDATA || path.join(home, 'AppData', 'Roaming'),
+      process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'),
+    );
+  } else if (process.platform === 'darwin') {
+    appDataBases.push(path.join(home, 'Library', 'Application Support'));
+  } else {
+    appDataBases.push(process.env.XDG_CONFIG_HOME || path.join(home, '.config'));
+  }
+  const channelIds = ['ai.larpcode.desktop', 'ai.larpcode.desktop.beta', 'ai.larpcode.desktop.dev'];
+  for (const base of appDataBases) {
+    for (const id of channelIds) add(path.join(base, id, 'xdg', 'state', 'opencode'));
+  }
+  // Last-resort legacy layouts (identity probing still gates these).
+  if (process.platform === 'win32') {
+    add(path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'opencode'));
   }
   if (process.platform === 'darwin') {
-    const lib = path.join(home, 'Library', 'Application Support');
-    add(path.join(lib, 'ai.larpcode.desktop', 'xdg', 'state', 'opencode'));
-    add(path.join(lib, 'opencode'));
+    add(path.join(home, 'Library', 'Application Support', 'opencode'));
   }
   return dirs;
 }
