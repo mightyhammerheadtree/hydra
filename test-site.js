@@ -139,6 +139,21 @@ function startTestSite(port) {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'content-encoding': 'gzip' });
       return res.end(body);
     }
+    if (path === '/ddg-like') {
+      // mimics the patterns that broke on duckduckgo.com: root-relative
+      // @font-face in an inline <style>, a preloaded font, an unquoted
+      // <script src>, and a Permissions-Policy with interest-cohort
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'permissions-policy': 'interest-cohort=(), camera=(), microphone=()',
+      });
+      return res.end('<!DOCTYPE html><html><head><title>DDG-like</title>' +
+        '<link rel="preload" href="/static-assets/font/DuckSans.woff2" as="font">' +
+        '<style>@font-face{font-family:Duck;src:url(/static-assets/font/DuckSans.woff2) format("woff2")}</style>' +
+        '<script src=/s.js></script>' +
+        '<script src="/app.js"></script>' +
+        '</head><body>ddg-like</body></html>');
+    }
     res.writeHead(404, { 'content-type': 'text/plain' });
     res.end('not found');
   });

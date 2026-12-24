@@ -1,6 +1,8 @@
-//! TLS client via the system OpenSSL, dlopen'd at runtime.
+//! TLS client via the system OpenSSL, loaded at runtime.
 //! Zero crates: we declare the tiny ABI surface we need and resolve it with
-//! dlopen/dlsym. If no libssl is present the server still runs, it just
+//! the platform dynamic loader (dlopen/dlsym on Unix, LoadLibraryA /
+//! GetProcAddress on Windows — see sys::lib_open/lib_sym). If no libssl
+//! is present the server still runs, it just
 //! refuses https:// upstreams with a clear error.
 //!
 //! The streams are fully non-blocking: SSL_connect/SSL_read/SSL_write return
@@ -12,14 +14,7 @@
 use crate::sys::Fd;
 use std::ffi::{c_char, c_int, c_long, c_void, CString};
 use std::io;
-use std::os::fd::IntoRawFd;
 
-extern "C" {
-    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-}
-
-const RTLD_NOW: c_int = 0x2;
 pub const SSL_ERROR_NONE: c_int = 0;
 pub const SSL_ERROR_SSL: c_int = 1;
 pub const SSL_ERROR_WANT_READ: c_int = 2;
@@ -61,8 +56,7 @@ pub struct TlsApi {
 }
 
 fn sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
-    let cname = CString::new(name).ok()?;
-    let p = unsafe { dlsym(lib, cname.as_ptr()) };
+    let p = crate::sys::lib_sym(lib, name);
     if p.is_null() {
         None
     } else {
@@ -73,9 +67,12 @@ fn sym<T>(lib: *mut c_void, name: &str) -> Option<T> {
 impl TlsApi {
     /// Try to load a usable OpenSSL from the usual sonames.
     pub fn load() -> Option<TlsApi> {
-        for so in ["libssl.so.3", "libssl.so.1.1", "libssl.so"] {
-            let cname = CString::new(so).ok()?;
-            let lib = unsafe { dlopen(cname.as_ptr(), RTLD_NOW) };
+        #[cfg(unix)]
+        let names = ["libssl.so.3", "libssl.so.1.1", "libssl.so"];
+        #[cfg(windows)]
+        let names = ["libssl-3-x64.dll", "libssl-3.dll", "libssl-1_1-x64.dll", "libssl-1_1.dll"];
+        for so in names {
+            let lib = crate::sys::lib_open(so);
             if lib.is_null() {
                 continue;
             }
@@ -152,7 +149,9 @@ impl TlsApi {
         if ssl.is_null() {
             return Err(io::Error::new(io::ErrorKind::Other, "SSL_new failed"));
         }
-        if unsafe { (self.f_set_fd)(ssl, fd) } != 1 {
+        // SSL_set_fd takes a C int; on Windows the SOCKET handle is
+        // truncated to int here (OpenSSL's own Windows BIO does the same).
+        if unsafe { (self.f_set_fd)(ssl, fd as c_int) } != 1 {
             unsafe { (self.f_free)(ssl) };
             return Err(io::Error::new(io::ErrorKind::Other, "SSL_set_fd failed"));
         }
@@ -174,7 +173,7 @@ impl TlsApi {
     /// Take ownership of a connected non-blocking TcpStream and start a TLS
     /// handshake on it (driven by the reactor).
     pub fn wrap(&self, stream: std::net::TcpStream, hostname: &str) -> io::Result<TlsStream> {
-        let fd = stream.into_raw_fd();
+        let fd = crate::sys::tcp_detach_fd(stream);
         let mut tls = self.stream(fd, hostname)?;
         tls.owns_fd = true;
         Ok(tls)

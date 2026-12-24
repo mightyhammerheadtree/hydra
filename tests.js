@@ -157,12 +157,13 @@ async function main() {
     assert.strictEqual(r.status, 200);
     const s = r.body.toString();
     pageBody = s;
-    assert.ok(s.includes('<script src="/inject.js"></script>'), 'inject script missing');
+    assert.ok(s.includes('__HYDRA_INJECTED__'), 'inline inject script missing');
+    assert.ok(!s.includes('<script src="/inject.js"></script>'), 'external inject tag should be inlined');
     assert.ok(s.includes('window.__HYDRA_COOKIES='), 'cookie snapshot missing');
-    assert.ok(!s.includes('content-security-policy'), 'CSP meta not stripped');
+    assert.ok(!s.includes('<meta http-equiv="content-security-policy"'), 'CSP meta not stripped');
     assert.ok(s.includes('Hydra test page'));
     // injection must come before the first page script
-    assert.ok(s.indexOf('/inject.js') < s.indexOf('/app.js'));
+    assert.ok(s.indexOf('__HYDRA_INJECTED__') < s.indexOf('/app.js'));
   });
 
   await test('CSS gets url() rewritten into proxy space', async () => {
@@ -170,6 +171,18 @@ async function main() {
     assert.strictEqual(r.status, 200);
     const s = r.body.toString();
     assert.ok(s.includes('url(/f/' + SID + '/' + base + '/img.svg)'), 'css url not rewritten: ' + s);
+  });
+
+  await test('DDG-like patterns: unquoted attrs, inline <style> fonts, permissions-policy', async () => {
+    const r = await req(HYDRA_PORT, '/f/' + SID + '/' + base + '/ddg-like');
+    assert.strictEqual(r.status, 200);
+    const s = r.body.toString();
+    assert.ok(s.includes('src="/f/' + SID + '/' + base + '/s.js"'), 'unquoted src not rewritten: ' + s.slice(0, 500));
+    assert.ok(s.includes('url(/f/' + SID + '/' + base + '/static-assets/font/DuckSans.woff2)'), 'inline style font url not rewritten');
+    assert.ok(s.includes('href="/f/' + SID + '/' + base + '/static-assets/font/DuckSans.woff2"'), 'preload font href not rewritten');
+    const pp = r.headers['permissions-policy'] || '';
+    assert.ok(!/interest-cohort/i.test(pp), 'interest-cohort not stripped: ' + pp);
+    assert.ok(pp.includes('camera='), 'other permissions-policy directives lost: ' + pp);
   });
 
   await test('cookie jar: Set-Cookie captured and replayed to upstream', async () => {

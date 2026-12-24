@@ -8,8 +8,10 @@ use crate::tls::{TlsApi, TlsStream};
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::net::UnixStream;
+#[cfg(unix)]
+use std::os::fd::FromRawFd;
+#[cfg(windows)]
+use std::os::windows::io::FromRawSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -81,17 +83,17 @@ pub enum Sock {
     Tcp(TcpStream),
     Udp(UdpSocket),
     Listener(TcpListener),
-    Unix(UnixStream),
+    Unix(WakeStream),
     Tls(TlsStream),
 }
 
 impl Sock {
     pub fn fd(&self) -> Fd {
         match self {
-            Sock::Tcp(s) => s.as_raw_fd(),
-            Sock::Udp(s) => s.as_raw_fd(),
-            Sock::Listener(s) => s.as_raw_fd(),
-            Sock::Unix(s) => s.as_raw_fd(),
+            Sock::Tcp(s) => tcp_fd(s),
+            Sock::Udp(s) => udp_fd(s),
+            Sock::Listener(s) => listener_fd(s),
+            Sock::Unix(s) => wake_fd(s),
             Sock::Tls(s) => s.fd,
         }
     }
@@ -340,7 +342,7 @@ pub struct Reactor {
     pub pending_tunnel: HashMap<(usize, u32), TunnelPending>,
     shared: Arc<Shared>,
     results: Arc<Mutex<Vec<ThreadResult>>>,
-    wake_w: UnixStream,
+    wake_w: WakeStream,
     wake_idx: usize,
     ports: Vec<u16>,
     events: Vec<EpollEvent>,
@@ -371,7 +373,7 @@ impl Reactor {
         tls: Option<TlsApi>,
     ) -> std::io::Result<Self> {
         let epfd = epoll_new()?;
-        let (wake_r, wake_w) = UnixStream::pair()?;
+        let (wake_r, wake_w) = wake_pair()?;
         wake_r.set_nonblocking(true)?;
         let shared = Arc::new(Shared { jobs: Mutex::new(VecDeque::new()), cv: Condvar::new() });
         let results: Arc<Mutex<Vec<ThreadResult>>> = Arc::new(Mutex::new(Vec::new()));
@@ -450,7 +452,7 @@ impl Reactor {
     }
 
     fn add_listener(&mut self, l: TcpListener, port: u16) -> std::io::Result<()> {
-        let fd = l.as_raw_fd();
+        let fd = listener_fd(&l);
         let idx = if let Some(i) = self.free.pop() {
             self.conns[i] = Some(Conn {
                 sock: Sock::Listener(l),
@@ -1003,10 +1005,10 @@ impl Reactor {
             match accepted {
                 Ok((stream, _peer)) => {
                     let _ = stream.set_nodelay(true);
-                    if let Err(_) = set_nonblocking(stream.as_raw_fd()) {
+                    if let Err(_) = set_nonblocking(tcp_fd(&stream)) {
                         continue;
                     }
-                    let _ = crate::sys::set_sock_bufs(stream.as_raw_fd());
+                    let _ = crate::sys::set_sock_bufs(tcp_fd(&stream));
                     let gen = self.next_gen();
                     let c = Conn {
                         sock: Sock::Tcp(stream),
@@ -1179,8 +1181,8 @@ fn run_job(purpose: Purpose) -> ThreadResult {
         Some(addr) => match TcpStream::connect_timeout(&addr, Duration::from_secs(8)) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
-                let _ = crate::sys::set_sock_bufs(s.as_raw_fd());
-                let _ = set_nonblocking(s.as_raw_fd());
+                let _ = crate::sys::set_sock_bufs(tcp_fd(&s));
+                let _ = set_nonblocking(tcp_fd(&s));
                 ThreadResult::Connected { purpose, stream: s }
             }
             Err(_) => ThreadResult::Failed { purpose, reason: 4 },
@@ -1243,5 +1245,8 @@ pub use crate::proto::*;
 // allow constructing TcpStream from raw fd (unused but kept for completeness)
 #[allow(dead_code)]
 fn from_raw(fd: Fd) -> TcpStream {
-    unsafe { TcpStream::from_raw_fd(fd) }
+    #[cfg(unix)]
+    return unsafe { TcpStream::from_raw_fd(fd) };
+    #[cfg(windows)]
+    return unsafe { TcpStream::from_raw_socket(fd as std::os::windows::io::RawSocket) };
 }

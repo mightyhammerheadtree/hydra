@@ -29,7 +29,7 @@ All source is checked in directly in this repo (no archives to unpack):
 
 | Path | What it is |
 |---|---|
-| `core/` | **Rust core** — the flagship server. Zero dependencies, hand-rolled epoll reactor, own WebSocket/SHA-1/base64/HTTP/TLS stack. Source in `core/src/`. **Linux only** (see below). |
+| `core/` | **Rust core** — the flagship server. Zero dependencies, hand-rolled epoll reactor, own WebSocket/SHA-1/base64/HTTP/TLS stack. Source in `core/src/`. **Linux + Windows** (epoll reactor on Linux; experimental WSAPoll backend on Windows — WSL2 also works). |
 | `hydra-server.js` | **Node edge server** — same endpoints, pure Node builtins, zero `npm install`. Runs on Windows, macOS, and Linux. |
 | `hydra-edge-bun.js` | Bun-native edge server (optional, needs [Bun](https://bun.sh)). |
 | `hydra-client.js` | Embeddable client SDK for browsers, Node, and Bun (TCP/UDP, auto-reconnect + MIGRATE, port hopping). |
@@ -37,7 +37,7 @@ All source is checked in directly in this repo (no archives to unpack):
 | `tests.js` | 22 tests for the Node edge — **cross-platform**. |
 | `tests-hydra-edge.js` | 6 HYDRA v1 tests for the JS edge — **cross-platform**. |
 | `tests-sdk.js` | SDK tests — JS-edge part is cross-platform; Rust-core part skips on non-Linux. |
-| `tests-core.js` | 14 protocol tests for the Rust core — **Linux only** (skips cleanly elsewhere). |
+| `tests-core.js` | 14 protocol tests for the Rust core — **Linux/Windows** (needs a built binary; Windows backend experimental). |
 | `bench/bench.js` | Throughput/RTT benchmark suite (optional deps, see `bench/package.json`). |
 | `test-site.js` | Local test site exercising CSS/JS/ESM/WASM/fetch/cookies/WebSocket. |
 | `scripts-hydra-dbg/hydra-perf.js` | Parity/perf harness used during development. |

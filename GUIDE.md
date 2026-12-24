@@ -29,7 +29,7 @@ and `http://YOUR-IP:PORT/`. There is no domain to block.
 | `hydra-client.js` | **Embeddable client SDK** (zero dependencies, ES module + CommonJS + global). TCP/UDP streams with automatic ACK flow control, batching, reconnect + MIGRATE, and automatic port hopping. | browser, node, bun |
 | `hydra.html` | The single-file proxy frontend (iframe-based, no service worker). | served by any of the servers |
 | `inject.js` | The client-side rewriter injected into proxied pages (hooks fetch/XHR/WebSocket/Worker, rewrites dynamic URLs, bridges document.cookie + localStorage). | served with hydra.html |
-| `tests-core.js` | 14 protocol tests against the Rust core (endpoints, /f/ http+https, rewrite, cookies, wisp TCP/UDP/CONTINUE, HYDRA v1 credits/batching/migration/port-hop, wisp-js wire interop). Linux only — prints `SKIPPED` and exits 0 elsewhere. | node (Linux) |
+| `tests-core.js` | 14 protocol tests against the Rust core (endpoints, /f/ http+https, rewrite, cookies, wisp TCP/UDP/CONTINUE, HYDRA v1 credits/batching/migration/port-hop, wisp-js wire interop). Linux/Windows (Windows backend experimental) — prints `SKIPPED` and exits 0 where no built binary exists. | node (Linux) |
 | `tests.js` | 22 tests for the Node edge (proxy paths, cookies, storage, CSP stripping, gzip, redirects, WS tunnel, wisp flow control). | node (all platforms) |
 | `tests-hydra-edge.js` | 6 HYDRA v1 tests against the JS edge, including MIGRATE. | node (all platforms) |
 | `tests-sdk.js` | SDK tests (TCP, 1 MB, UDP, migration, RTT) against the Rust core **and** the JS edge — including **socket death → auto MIGRATE to the next port with the stream surviving, RTT. On non-Linux the Rust suite is skipped and the JS-edge suite still runs. | node |
