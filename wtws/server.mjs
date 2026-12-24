@@ -72,7 +72,7 @@ export function startDemoHttp({ host = '127.0.0.1', port = 8080, hashB64 = '', w
   });
 }
 
-async function startWtServer({ host, port, token, denyPrivate, cert }) {
+export async function startWtServer({ host, port, token, denyPrivate, cert }) {
   const wrapErr = (e) => {
     const msg = String(e && e.message || e);
     const hint = /GLIBC|Cannot find module|NODE_MODULE_VERSION|not loaded|native addon/i.test(msg)
