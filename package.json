@@ -10,7 +10,9 @@
   },
   "scripts": {
     "start": "node wtws/server.mjs",
-    "test": "node wtws/session_smoke.mjs"
+    "start:nanoweb": "node nanoweb/server.mjs",
+    "test": "node wtws/session_smoke.mjs && node nanoweb/test.mjs",
+    "test:nanoweb": "node nanoweb/test.mjs"
   },
   "dependencies": {
     "@webtransport-bun/webtransport": "^0.3.0"

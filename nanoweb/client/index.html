@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nano. — wtws</title>
+<meta name="description" content="Browse the web through a single WebTransport connection. No UV, no chemical.js — just WTWS.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='%232226'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23fff'/%3E%3C/svg%3E">
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.5 system-ui, sans-serif; margin: 0; display: flex; flex-direction: column; height: 100vh; }
+  header { padding: .6rem 1rem; border-bottom: 1px solid #8884; }
+  .row { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: .25rem 0; }
+  h1 { font-size: 1.1rem; margin: 0 1rem 0 0; display: inline; }
+  #url { flex: 1 1 320px; padding: .45rem; font-size: 1rem; }
+  button { padding: .45rem 1rem; cursor: pointer; }
+  details { font-size: .85rem; }
+  details input { width: 30rem; max-width: 92vw; padding: .25rem; }
+  #status { font-size: .85rem; }
+  .ok { color: #1a7f37; } .err { color: #cf222e; }
+  iframe { flex: 1; width: 100%; border: 0; background: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <h1>nano. <small>wtws</small></h1>
+    <input id="url" type="url" placeholder="https://example.com" autocomplete="off" spellcheck="false">
+    <button id="go">Go</button>
+    <span id="status">starting…</span>
+  </div>
+  <details>
+    <summary>WTWS server settings</summary>
+    <div class="row"><label>WTWS URL</label><input id="wturl" size="44"></div>
+    <div class="row"><label>Cert hash</label><input id="hash" size="44"></div>
+    <div class="row"><label>Token</label><input id="token" size="44" autocomplete="off"></div>
+    <button id="testconn">Test WTWS connection</button>
+  </details>
+</header>
+<iframe id="view" title="nanoweb view"></iframe>
+
+<script>
+  // Injected by the nanoweb static server; placeholders if hosted elsewhere
+  // (e.g. GitHub Pages) — then fill the settings above manually.
+  window.__NW__ = {
+    hash: "__NW_HASH__",
+    port: "__NW_PORT__",
+    token: "__NW_TOKEN__",
+    appPort: "__NW_APP_PORT__",
+  };
+</script>
+<script src="codec.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
