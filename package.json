@@ -1,7 +1,7 @@
 {
-  "name": "wtws",
-  "version": "0.2.0",
-  "description": "WTWS — TCP + UDP tunneling over a single WebTransport session. TypeScript server (native QUIC addon) + single-file browser client.",
+  "name": "wtwisp",
+  "version": "0.3.0",
+  "description": "WISP v2.1 over WebTransport \u2014 looks like a WISP WebSocket, functions like WISP, backed by one WebTransport session",
   "homepage": "https://github.com/mightyhammerheadtree/hydra",
   "license": "MIT",
   "type": "module",
@@ -9,10 +9,10 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "start": "node wtws/server.ts",
-    "test": "node --test wtws/test/session.test.ts",
+    "start": "node wtwisp/server.ts",
+    "test": "node --test wtwisp/test/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "udp-echo": "node wtws/udp-echo.ts"
+    "udp-echo": "node wtwisp/udp-echo.ts"
   },
   "dependencies": {
     "@webtransport-bun/webtransport": "^0.3.0"
@@ -23,12 +23,10 @@
   },
   "keywords": [
     "webtransport",
-    "websocket",
-    "tcp",
-    "udp",
-    "tunnel",
+    "wisp",
     "proxy",
-    "quic",
-    "http3"
+    "udp",
+    "tcp",
+    "websocket"
   ]
 }

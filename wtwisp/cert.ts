@@ -1,11 +1,11 @@
-// Self-signed certificate generation for WTWS (zero dependencies).
+// Self-signed certificate generation for wtwisp (zero dependencies).
 //
 // Browsers accept a WebTransport server with an untrusted certificate
 // only via `serverCertificateHashes` pinning, which requires the cert
 // to be valid now and expire within ~two weeks. We therefore mint a
 // short-lived cert aligned to whole weeks (~13 days, stable hash for a
 // week at a time — same trick as upstream webtransport-go's example),
-// backed by a persisted EC P-256 key (wtws-key.pem, 0600) so the hash
+// backed by a persisted EC P-256 key (wtwisp-key.pem, 0600) so the hash
 // survives restarts within the week. If you serve a real certificate,
 // clients don't need pinning at all.
 import {
@@ -182,7 +182,7 @@ export function loadOrCreateCert(opts: {
   certFile?: string;
   certOut?: boolean;
 } = {}): LoadedCert {
-  const { keyFile = 'wtws-key.pem', certFile = 'wtws-cert.pem', certOut = true } = opts;
+  const { keyFile = 'wtwisp-key.pem', certFile = 'wtwisp-cert.pem', certOut = true } = opts;
 
   let privateKey: KeyObject;
   let keyPem: string;

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>wtwisp demo — WISP v2.1 over WebTransport</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 760px; padding: 0 1rem; }
+  code, pre { background: #f4f4f6; border-radius: 6px; }
+  pre { padding: .75rem 1rem; overflow-x: auto; }
+  label { display: inline-block; min-width: 7.5rem; }
+  .row { margin: .35rem 0; }
+  #log { white-space: pre-wrap; height: 14rem; overflow-y: auto; }
+  button { margin-right: .5rem; }
+</style>
+</head>
+<body>
+<h1>wtwisp demo</h1>
+<p>WISP v2.1 packets (CONNECT / DATA / CONTINUE / CLOSE / INFO) carried over one
+WebTransport session. The server's cert pin is injected below; same-origin
+clients can also auto-fetch it from <code>/wtwisp-hash.txt</code>.</p>
+
+<div class="row"><label>Server</label><span id="server-url"></span></div>
+<div class="row"><label>Target host</label><input id="host" value="example.com" size="28"></div>
+<div class="row"><label>Target port</label><input id="port" value="80" size="6"></div>
+<div class="row">
+  <button id="connect-tcp">Connect TCP</button>
+  <button id="connect-udp">Connect UDP</button>
+  <button id="disconnect" disabled>Disconnect</button>
+</div>
+<div class="row"><label>Send (TCP text / UDP)</label><input id="msg" value="GET / HTTP/1.0\r\nHost: example.com\r\n\r\n" size="46"></div>
+<div class="row"><button id="send" disabled>Send</button></div>
+
+<pre id="log"></pre>
+
+<script src="/wtwisp.js"></script>
+<script>
+  // Placeholders are substituted by the wtwisp server when it serves this
+  // page; left untouched they simply mean "not injected".
+  const injected = (s) => s.startsWith('__') ? '' : s;
+  const CERT_HASH = injected('__WTWISP_CERT_HASH_B64__');
+  const WT_PORT = injected('__WTWISP_PORT__') || '4433';
+  const PASSWORD = injected('__WTWISP_PASSWORD__');
+  const SERVER_URL = `${location.protocol}//${location.hostname}:${WT_PORT}/wtwisp`;
+  document.getElementById('server-url').textContent = SERVER_URL;
+
+  const logEl = document.getElementById('log');
+  const log = (...a) => { logEl.textContent += a.join(' ') + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+
+  let client = null, stream = null;
+  const setConnected = (on) => {
+    document.getElementById('disconnect').disabled = !on;
+    document.getElementById('send').disabled = !on;
+  };
+
+  async function ensureClient() {
+    if (client) return client;
+    client = new WtwispClient(SERVER_URL, {
+      serverCertHashBase64: CERT_HASH || undefined,
+      username: 'wtwisp',
+      password: PASSWORD || undefined,
+      onMotd: (m) => log('[motd]', m),
+    });
+    await client.ready;
+    log('WISP handshake complete (v2.1).');
+    return client;
+  }
+
+  document.getElementById('connect-tcp').onclick = async () => {
+    try {
+      const c = await ensureClient();
+      const host = document.getElementById('host').value.trim();
+      const port = Number(document.getElementById('port').value || 443);
+      stream = await c.connectTCP(host, port);
+      stream.onData = (bytes) => log('[tcp]', new TextDecoder().decode(bytes.slice(0, 200)));
+      stream.onClose = (r) => { log('[tcp] closed, reason 0x' + r.toString(16)); setConnected(false); };
+      setConnected(true);
+      log(`TCP stream to ${host}:${port} open.`);
+    } catch (e) {
+      log('connect failed:', e.message);
+    }
+  };
+
+  document.getElementById('connect-udp').onclick = async () => {
+    try {
+      const c = await ensureClient();
+      const host = document.getElementById('host').value.trim();
+      const port = Number(document.getElementById('port').value || 53);
+      stream = await c.connectUDP(host, port);
+      stream.onData = (bytes) => log('[udp]', bytes.length, 'bytes:', [...bytes.slice(0, 32)].join(' '));
+      stream.onClose = (r) => { log('[udp] closed, reason 0x' + r.toString(16)); setConnected(false); };
+      setConnected(true);
+      log(`UDP stream to ${host}:${port} open.`);
+    } catch (e) {
+      log('connect failed:', e.message);
+    }
+  };
+
+  document.getElementById('send').onclick = () => {
+    if (!stream) return;
+    const text = document.getElementById('msg').value.replace(/\\r/g, '\r').replace(/\\n/g, '\n');
+    stream.send(new TextEncoder().encode(text));
+    log('[send]', JSON.stringify(text.slice(0, 80)));
+  };
+
+  document.getElementById('disconnect').onclick = () => {
+    stream?.close();
+    client?.close();
+    client = null; stream = null;
+    setConnected(false);
+    log('disconnected.');
+  };
+</script>
+</body>
+</html>

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Tiny UDP echo server for testing the WTWS demo's UDP path.
-//   node wtws/udp-echo.ts [port]   (default 9999, binds 127.0.0.1)
+// Tiny UDP echo server for testing the wtwisp demo's UDP path.
+//   node wtwisp/udp-echo.ts [port]   (default 9999, binds 127.0.0.1)
 import dgram from 'node:dgram';
 
 const port = Number(process.argv[2] || 9999);
