@@ -1,21 +1,31 @@
 #!/usr/bin/env node
-// larpview static server — serves the framework-free browser client in web/.
+// larpview — open your LarpCode desktop client in a browser tab.
 //
 //   node server.ts [--host 127.0.0.1] [--port 3100]
 //
-// Zero required flags. The page talks *directly* to your LarpCode server;
-// LarpCode's server allows localhost origins, so no proxy is needed.
+// Zero required flags. The LarpCode server (the desktop app's managed
+// service, or a manual `larpcode serve`) already embeds and serves the
+// exact desktop frontend, so larpview doesn't re-implement any of it:
+// its job is to find that server and hand the browser over to it.
+// GET /open — and any unknown path, for SPA deep links — 302-redirects
+// to the discovered service; the landing page at / auto-opens it too.
+// The browser ends up on LarpCode's own origin, so the desktop app and
+// the browser tab are simply two clients of the same server, syncing
+// live, with larpview itself spawning and storing nothing.
 //
-// Auto-connect: the LarpCode desktop app runs its own managed server
-// instance and records {url, password, pid} in a registration file under its
-// state directory. When bound to loopback, this server reads that file
-// (see discoverLarpcodeService) and exposes it at GET /discovery so a
-// first-run page can connect with no setup at all. Override the search with
-// LARPVIEW_DISCOVERY_FILE=<path to a registration json>. This server
-// otherwise only serves static files: index.html, app.js, api.js, style.css.
+// Auto-discovery: the desktop app records {url, password, pid} in a
+// registration file under its state directory. When bound to loopback,
+// this server reads that file (see discoverLarpcodeService), verifies
+// the endpoint really is LarpCode (probeService checks the LarpCode-only
+// /_larpcode/settings route — OpenCode speaks the same /api/* protocol
+// and must not win auto-discovery), and exposes it at GET /discovery.
+// Override the search with LARPVIEW_DISCOVERY_FILE=<registration json>.
+// Everything else is static files from web/ (just the landing page now)
+// with ETag revalidation and gzip.
 //
 // Runs directly on Node ≥ 22.18 (built-in type stripping); no build step.
 import http from 'node:http';
+import { gzipSync } from 'node:zlib';
 import { createReadStream } from 'node:fs';
 import { readFile, readdir, stat } from 'node:fs/promises';
 import os from 'node:os';
@@ -113,17 +123,22 @@ ${svc.password}`;
     let names: string[];
     try { names = await readdir(dir); } catch { continue; }
     names.sort((a, b) => (a === 'service.json' ? -1 : b === 'service.json' ? 1 : a.localeCompare(b)));
-    for (const name of names) {
-      if (!/^service(-.*)?\.json$/.test(name)) continue;
-      push(await readRegistrationFile(path.join(dir, name)));
-    }
+    const files = names.filter((n) => /^service(-.*)?\.json$/.test(n));
+    // Read in parallel (order preserved) — usually just one file per dir.
+    const found = await Promise.all(files.map((n) => readRegistrationFile(path.join(dir, n))));
+    for (const svc of found) push(svc);
   }
   return out;
 }
 
 /**
- * True when the server accepts these credentials. Any reply other than
- * 401/403 counts (a booting server may answer 503 — right server, not ready).
+ * True when this is a LarpCode server that accepts these credentials.
+ * Identity matters, not just auth: a plain OpenCode server answers
+ * /api/info with the same Basic credentials (shared protocol and session
+ * format), so credentials alone would happily auto-connect larpview to
+ * the wrong client's data. /_larpcode/settings exists only on LarpCode:
+ * 404 there = not LarpCode, 401/403 = wrong credentials, anything else
+ * (including 503 while booting) = right server, maybe not ready yet.
  */
 export async function probeService(svc: DiscoveredService, fetchImpl: typeof fetch = fetch): Promise<boolean> {
   try {
@@ -131,8 +146,8 @@ export async function probeService(svc: DiscoveredService, fetchImpl: typeof fet
     if (svc.password) {
       headers.Authorization = 'Basic ' + Buffer.from(`opencode:${svc.password}`).toString('base64');
     }
-    const res = await fetchImpl(`${svc.url}/api/info`, { headers, signal: AbortSignal.timeout(2000) });
-    return res.status !== 401 && res.status !== 403;
+    const res = await fetchImpl(`${svc.url}/_larpcode/settings`, { headers, signal: AbortSignal.timeout(2000) });
+    return res.status !== 401 && res.status !== 403 && res.status !== 404;
   } catch {
     return false;
   }
@@ -140,34 +155,126 @@ export async function probeService(svc: DiscoveredService, fetchImpl: typeof fet
 
 /**
  * The live desktop service: the first registration (env file, then state
- * dirs) whose credentials the server actually accepts. Registrations with
- * wrong/stale passwords or unreachable servers are skipped.
+ * dirs) that verifies as LarpCode with its password. Registrations for
+ * plain OpenCode, wrong/stale passwords, or unreachable servers are skipped.
  */
 export async function discoverLarpcodeService(
   dirs: string[] = discoveryDirs(),
   fetchImpl: typeof fetch = fetch,
 ): Promise<DiscoveredService | null> {
-  for (const svc of await collectRegistrations(dirs)) {
-    if (await probeService(svc, fetchImpl)) return svc;
-  }
-  return null;
+  const candidates = await collectRegistrations(dirs);
+  // Probe in parallel, but keep registration order: first accepted wins.
+  const accepted = await Promise.all(candidates.map((svc) => probeService(svc, fetchImpl)));
+  const i = accepted.findIndex(Boolean);
+  return i >= 0 ? candidates[i] : null;
 }
 
 const isLoopbackHost = (h: string): boolean => h === '127.0.0.1' || h === '::1' || h === 'localhost';
+
+// Static assets are few and small (just the landing page), so cache each
+// file's bytes — plus a pre-gzipped copy — keyed by mtime/size. Repeat
+// loads then cost a 304 revalidation instead of re-sending the body.
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
+const MAX_CACHED_BYTES = 8 * 1024 * 1024;
+
+interface StaticEntry {
+  etag: string;
+  mtimeMs: number;
+  size: number;
+  raw?: Buffer;
+  gz?: Buffer;
+}
+
+const staticCache = new Map<string, StaticEntry>();
+
+async function staticEntry(filePath: string, mtimeMs: number, size: number): Promise<StaticEntry> {
+  const hit = staticCache.get(filePath);
+  if (hit && hit.mtimeMs === mtimeMs && hit.size === size) return hit;
+  const entry: StaticEntry = {
+    etag: `"${size.toString(36)}-${Math.floor(mtimeMs).toString(36)}"`,
+    mtimeMs,
+    size,
+  };
+  if (size <= MAX_CACHED_BYTES) {
+    entry.raw = await readFile(filePath);
+    if (entry.raw.length === size && COMPRESSIBLE.has(path.extname(filePath)) && size >= 1024) {
+      entry.gz = gzipSync(entry.raw, { level: 6 });
+    }
+  }
+  staticCache.set(filePath, entry);
+  return entry;
+}
+
+/** Pre-compress known assets at startup so the first page hit is already fast. */
+async function warmStaticCache(): Promise<void> {
+  let names: string[];
+  try { names = await readdir(WEB_DIR); } catch { return; }
+  await Promise.all(names.map(async (name) => {
+    const filePath = path.join(WEB_DIR, name);
+    const st = await stat(filePath).catch(() => null);
+    if (st?.isFile()) await staticEntry(filePath, st.mtimeMs, st.size).catch(() => {});
+  }));
+}
 
 /** Serve the larpview web UI. Exported for tests/embedders. */
 export function startStaticServer(opts: { host?: string; port?: number; discoveryDirs?: string[] } = {}): Promise<http.Server> {
   const { host = '127.0.0.1', port = 3100 } = opts;
   const loopback = isLoopbackHost(host);
+  void warmStaticCache();
+
+  // /discovery rescans registration files and probes the service; cache the
+  // result briefly (and share one in-flight scan) so repeat hits are free.
+  let discAt = 0;
+  let discVal: DiscoveredService | null = null;
+  let discInflight: Promise<DiscoveredService | null> | null = null;
+  const discoveryCached = (): Promise<DiscoveredService | null> => {
+    if (discInflight) return discInflight;
+    if (Date.now() - discAt < 2000) return Promise.resolve(discVal);
+    discInflight = discoverLarpcodeService(opts.discoveryDirs ?? discoveryDirs())
+      .then((v) => { discVal = v; discAt = Date.now(); discInflight = null; return v; })
+      .catch(() => { discInflight = null; return discVal; });
+    return discInflight;
+  };
+
   const server = http.createServer(async (req, res) => {
     try {
-      const urlPath = decodeURIComponent(new URL(req.url || '/', 'http://localhost').pathname);
+      let urlPath: string;
+      let search = '';
+      try {
+        const u = new URL(req.url || '/', 'http://localhost');
+        urlPath = decodeURIComponent(u.pathname);
+        search = u.search;
+      } catch {
+        res.writeHead(400, { 'content-type': 'text/plain' });
+        res.end('bad request\n');
+        return;
+      }
+      // Hand the browser to the discovered LarpCode service's own UI.
+      // Loopback-only, like /discovery: the target URL comes from a local
+      // registration file and must never be served to remote callers.
+      const redirectToService = async (suffix: string): Promise<boolean> => {
+        if (!loopback) return false;
+        const found = await discoveryCached();
+        if (!found) return false;
+        res.writeHead(302, { location: found.url + suffix, 'cache-control': 'no-store' });
+        res.end();
+        return true;
+      };
       if (urlPath === '/discovery') {
         // Loopback-only: this hands the desktop service password to the page,
         // which is fine on your own machine and never exposed beyond it.
-        const found = loopback ? await discoverLarpcodeService(opts.discoveryDirs ?? discoveryDirs()) : null;
-        res.writeHead(found ? 200 : 404, { 'content-type': 'application/json; charset=utf-8' });
+        const found = loopback ? await discoveryCached() : null;
+        res.writeHead(found ? 200 : 404, {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        });
         res.end(JSON.stringify(found ?? { error: 'no larpcode service registration found' }) + '\n');
+        return;
+      }
+      if (urlPath === '/open') {
+        if (await redirectToService('/')) return;
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' });
+        res.end('No running LarpCode service found. Start the LarpCode desktop app (or run `larpcode serve`), then try again.\n');
         return;
       }
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
@@ -179,14 +286,45 @@ export function startStaticServer(opts: { host?: string; port?: number; discover
       }
       const st = await stat(filePath).catch(() => null);
       if (!st || !st.isFile()) {
+        // Not a larpview file — likely an SPA deep link into the LarpCode
+        // client (e.g. /session/<id>). Hand it to that client's own
+        // router on its origin, path and query preserved.
+        if (await redirectToService(urlPath + search)) return;
         res.writeHead(404, { 'content-type': 'text/plain' });
         res.end('not found\n');
         return;
       }
-      res.writeHead(200, { 'content-type': MIME[path.extname(filePath)] || 'application/octet-stream' });
+      const entry = await staticEntry(filePath, st.mtimeMs, st.size);
+      const ext = path.extname(filePath);
+      const headers: http.OutgoingHttpHeaders = {
+        'content-type': MIME[ext] || 'application/octet-stream',
+        etag: entry.etag,
+        // Revalidate every load (cheap 304s); never heuristic-cache a page
+        // or script that may have just been updated on disk.
+        'cache-control': 'no-cache',
+      };
+      if (COMPRESSIBLE.has(ext)) headers.vary = 'Accept-Encoding';
+      const inm = req.headers['if-none-match'];
+      if (inm && inm.split(',').map((v) => v.trim()).includes(entry.etag)) {
+        res.writeHead(304, headers);
+        res.end();
+        return;
+      }
+      const headOnly = req.method === 'HEAD';
+      if (entry.raw) {
+        const useGz = !!entry.gz && /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+        const body: Buffer = useGz ? (entry.gz as Buffer) : entry.raw;
+        if (useGz) headers['content-encoding'] = 'gzip';
+        headers['content-length'] = String(body.length);
+        res.writeHead(200, headers);
+        res.end(headOnly ? undefined : body);
+        return;
+      }
+      res.writeHead(200, headers);
+      if (headOnly) { res.end(); return; }
       createReadStream(filePath).pipe(res);
     } catch {
-      res.writeHead(500, { 'content-type': 'text/plain' });
+      if (!res.headersSent) res.writeHead(500, { 'content-type': 'text/plain' });
       res.end('server error\n');
     }
   });
@@ -207,11 +345,11 @@ async function main(): Promise<void> {
   const host = flag('--host') || '127.0.0.1';
   const port = Number(flag('--port') || 3100);
   const server = await startStaticServer({ host, port });
-  console.log('larpview — LarpCode client for the browser');
-  console.log(`  UI        : http://${host}:${port}/`);
-  console.log('  LarpCode  : auto-connects to the desktop app service when found; else `larpcode serve`');
+  console.log('larpview — your LarpCode desktop client, in a browser tab');
+  console.log(`  Open      : http://${host}:${port}/  (hands you over to your running LarpCode server's own UI)`);
+  console.log('  Bookmark  : http://' + host + ':' + port + '/open  (straight to the client)');
   void discoverLarpcodeService().then((d) => {
-    if (d) console.log(`  Desktop   : found running service at ${d.url} — the page will auto-connect`);
+    if (d) console.log(`  Desktop   : found running LarpCode service at ${d.url} — the page will open it`);
   }).catch(() => {});
   console.log(`  Page auth : ${host === '127.0.0.1' || host === 'localhost' ? 'open to local tabs' : 'WARNING: bound beyond loopback'}`);
   console.log('  Ctrl+C to stop');

@@ -1,117 +1,81 @@
 # larpview
 
-**A LarpCode client for the browser.** Everything LarpCode (the OpenCode fork)
-can do, in one browser tab: chats, streaming replies, tool calls, permissions,
-models/agents, commands — with a deliberately minimal, framework-free UI.
+**Your LarpCode desktop client, in a browser tab.**
 
-```
-┌──────────────────┬─────────────────────────────────────────┐
-│ larpview         │  session title    [model] [agent] [Stop]│
-│ [+ New] [Settings]│                                         │
-├──────────────────┤  messages (text, reasoning, tool calls) │
-│ ● chat one       │                                         │
-│ ○ chat two       │  [permission prompts appear here]       │
-│ ○ chat three     │                                         │
-│                  │  [+][/]  message…              [Send]    │
-└──────────────────┴─────────────────────────────────────────┘
-```
-
-- **Left bar**: top strip with options (New chat, Settings), chat history below it — click to open, hover for Rename / Fork / Archive / Delete. A dot marks running chats.
-- **Main pane**: the conversation — markdown-lite assistant text, collapsible reasoning and tool calls (input/output), shell blocks, system/switch notices, permission cards (Allow once / Always / Reject), and the composer with file attachments and `/` slash commands.
-
-TypeScript + JavaScript only. **No frameworks, no build step** — the browser code is plain ES modules served as-is; the tiny Node server just serves the static files.
+The LarpCode server — whether it's the desktop app's managed service or a
+manual `larpcode serve` — already embeds and serves the exact desktop
+frontend. larpview doesn't re-implement any of that. It finds your running
+LarpCode server on this machine, verifies it really is LarpCode, and hands
+the browser tab over to the real client: every chat, every tool (file
+edits, terminal, diffs, MCP, plugins), egress controls, themes — all of it,
+identical to the desktop app, because it literally is the same app running
+on the same server.
 
 ## Quickstart
 
-Terminal 1 — the backend (LarpCode's own server):
+```sh
+npm start          # zero dependencies; Node ≥ 22.18
+```
+
+Open <http://127.0.0.1:3100/> — larpview looks for a running LarpCode
+desktop service and opens it automatically. Or bookmark
+<http://127.0.0.1:3100/open> to jump straight to the client.
+
+No setup, no credentials to paste: discovery reads the registration file
+the desktop app maintains, and the client signs itself in exactly as it
+does inside the desktop app.
+
+## Using the desktop app and larpview at the same time
+
+They're two windows on one server, so they sync live: send from one,
+the other updates. The desktop app is untouched — larpview spawns nothing
+and stores nothing. The one thing to avoid is prompting the *same chat*
+from both at the same moment; replies will interleave, which is confusing
+rather than harmful.
+
+## No desktop service running?
+
+Start the LarpCode desktop app, or run `larpcode serve` yourself, then
+reload the page. The landing page also has a manual form (URL + optional
+password) that verifies the target really is LarpCode before opening —
+plain OpenCode speaks the same API, so larpview warns if you point it at
+the wrong server (you can still open it deliberately).
+
+One data note: the desktop app keeps its sessions under its own
+application data directory, while a hand-started `larpcode serve` uses
+the CLI's default data directory. They can therefore hold different
+session lists. Discovery always prefers the desktop service; on first
+run the desktop app also offers to import sessions from an existing
+OpenCode install.
+
+## How it works
+
+- **`server.ts`** — the whole backend (zero dependencies):
+  - **Discovery**: finds the desktop service's registration file
+    (`service.json` in the state dirs, or `$LARPVIEW_DISCOVERY_FILE`),
+    checks the pid is alive, and *verifies identity* by probing the
+    LarpCode-only `/_larpcode/settings` route with the registration
+    password — credentials alone can't distinguish LarpCode from
+    OpenCode, since they share the protocol. Results are cached briefly.
+  - **`/open`** and unknown paths (SPA deep links like `/session/<id>`)
+    302-redirect to the discovered service, path/query preserved.
+  - **`/discovery`** returns the verified service for the landing page.
+    Loopback-only and `no-store`: it carries the service password, so it
+    is never exposed beyond your own machine and never cached.
+  - Static serving for the landing page with ETag/304 revalidation and
+    gzip.
+- **`web/index.html`** — the landing page (single self-contained file):
+  auto-opens the discovered client, and offers the manual server form
+  with identity verification.
+
+After the redirect, the tab talks only to your LarpCode server — the
+same frontend, the same sign-in flow, the same updates as the desktop.
+
+## Development
 
 ```sh
-larpcode serve            # http://127.0.0.1:4096 by default
-# with a password:  OPENCODE_SERVER_PASSWORD=secret larpcode serve
+npm test           # discovery (incl. identity rejection) + server/redirect tests
+npm run typecheck
 ```
 
-Terminal 2 — larpview:
-
-```sh
-npm install
-npm start                 # http://127.0.0.1:3100/
-```
-
-Open the page. First run opens Settings: confirm the server URL
-(`http://127.0.0.1:4096`), optionally set the **directory** (project folder on
-the server machine — empty means the server's working directory) and the
-server **password** if one is set, then *Save & connect*. Settings persist in
-`localStorage`; you can point larpview at any LarpCode/OpenCode server,
-including another machine (the server must allow your origin — localhost
-origins are allowed by default).
-
-## No `larpcode serve` needed (desktop auto-connect)
-
-If the **LarpCode desktop app** is running, you don't need to start a server
-yourself: the desktop app runs its own managed service instance and records
-its address + password in a registration file (`service[-<channel>].json` in
-its state directory). larpview's static server reads that file (loopback
-only, PID-checked) and serves it at `/discovery`; on first run the page
-auto-connects with zero setup — you can disconnect/reconnect or point it at a
-different server any time in Settings.
-
-So the whole flow can be just:
-
-```sh
-# desktop app open (or `larpcode serve` in another terminal)
-npm start   # http://127.0.0.1:3100/ — auto-connects
-```
-
-Discovery is self-validating: larpview probes each candidate registration
-against the server's `/api/info` and only accepts one whose password works
-(wrong/stale credentials are skipped). If a previously saved password ever
-goes stale (e.g. the desktop service restarted with a new one), the page
-re-discovers and retries once on a 401 before showing Settings.
-
-Notes: `larpcode serve` in the foreground binds the first free port from 4096
-upward and, unless `OPENCODE_PASSWORD` is set, generates a random password
-(printed next to the `server listening on …` line). Exotic installs can point
-discovery at a specific file with `LARPVIEW_DISCOVERY_FILE=/path/to/service.json node server.ts`.
-
-## Features
-
-- **Sessions**: create, open, rename, fork, archive, delete; last-opened chat reopens on load; running state (Stop button, sidebar dots) from `/api/session/active` + live events.
-- **Chat**: prompt with text + file attachments (base64), streaming updates via the SSE event stream (`/api/event`) with debounced refetch, older-message paging, cost/token meta line.
-- **Models & agents**: header pickers backed by `/api/model` and `/api/agent`, switched per session (`switchModel` / `switchAgent`).
-- **Permissions**: pending requests render inline with Once / Always / Reject (`decision` replies), polled + event-driven.
-- **Slash commands**: `/` button (or just type `/name args`) via the command endpoint; catalog from `/api/command`.
-- **Session controls**: Compact, Stop (interrupt).
-- **Settings**: server URL, directory, Basic-auth username/password (user `opencode`), connection test; plus **LarpCode extras** — server settings readout (`/_larpcode/settings`), egress status (`/_larpcode/egress`), backup export download (`/_larpcode/backup/export`), reset limits (`/_larpcode/reset-limits`).
-
-## How it talks to LarpCode
-
-Directly, over the same HTTP API LarpCode's own app uses — no proxy:
-
-- Auth: `Authorization: Basic opencode:<password>` per request (also on the fetch-stream SSE connection, which is why events use `fetch` streaming instead of `EventSource`).
-- Project scope: `x-opencode-directory: <url-encoded path>` header when a directory is configured.
-- Endpoints: `/api/info`, `/api/session*` (CRUD, fork, prompt, command, interrupt, compact, model/agent switch, active), `/api/session/:id/message` (paged), `/api/model`, `/api/agent`, `/api/command`, `/api/permission/request` + replies, `/api/event` (SSE), and the `/_larpcode/*` extras above. Anything the server doesn't offer (e.g. plain OpenCode without LarpCode extras) degrades quietly.
-
-## Develop
-
-```sh
-npm test            # API shaping, SSE parsing, markdown-lite, static server
-npm run typecheck   # tsc --noEmit (server + tests; web/*.js is plain JS)
-```
-
-## Layout
-
-```
-server.ts      zero-dependency static server for web/ (node:http)
-web/
-  index.html   the 3-section shell: sidebar options, history, chat pane
-  app.js       UI wiring, rendering, settings store, event-driven refresh
-  api.js       LarpApi — fetch client + SSE-over-fetch + endpoint methods
-  style.css    minimal dark theme
-test/          node:test suites (stubbed fetch, no backend needed)
-```
-
-## Limitations (initial version)
-
-- No terminal (PTY) pane yet — the API has PTY endpoints, but a browser terminal is a separate piece of work.
-- Live updates refetch rather than patch token-by-token (SSE is volatile by contract); locally this is instant, and open tool/reasoning panels stay open across refetches.
-- One server + one directory at a time (switch in Settings).
+`server.ts` runs directly on Node ≥ 22.18 type stripping; no build step.
