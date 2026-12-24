@@ -145,6 +145,11 @@
     const res = await fetch(new URL('/_larpcode/settings', url), { headers });
     if (res.status === 404) return 'not-larpcode';
     if (res.status === 401 || res.status === 403) return 'bad-creds';
+    // Status alone proves nothing: OpenCode's server answers unknown
+    // paths with its SPA shell (200 HTML). Require the JSON payload.
+    if (!(res.headers.get('content-type') || '').includes('application/json')) return 'not-larpcode';
+    const d = await res.json().catch(() => null);
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return 'not-larpcode';
     return 'larpcode';
   }
 

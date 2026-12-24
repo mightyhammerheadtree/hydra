@@ -135,12 +135,15 @@ ${svc.password}`;
 
 /**
  * True when this is a LarpCode server that accepts these credentials.
- * Identity matters, not just auth: a plain OpenCode server answers
- * /api/info with the same Basic credentials (shared protocol and session
- * format), so credentials alone would happily auto-connect larpview to
- * the wrong client's data. /_larpcode/settings exists only on LarpCode:
- * 404 there = not LarpCode, 401/403 = wrong credentials, anything else
- * (including 503 while booting) = right server, maybe not ready yet.
+ * Identity matters, not just auth: a plain OpenCode server accepts the
+ * same Basic credentials (shared protocol and session format), so
+ * credentials alone would happily auto-connect larpview to the wrong
+ * client's data. The marker is /_larpcode/settings — but the reply must
+ * be its actual JSON payload, not just a passing status: OpenCode's
+ * web-ui answers unknown paths with its SPA shell (200 text/html),
+ * which false-positives any status-only check (LarpCode's web-ui had
+ * to special-case /_larpcode/ delegation for exactly this reason).
+ * 401/403 = wrong credentials; 404/HTML/non-object = not LarpCode.
  */
 export async function probeService(svc: DiscoveredService, fetchImpl: typeof fetch = fetch): Promise<boolean> {
   try {
@@ -149,7 +152,10 @@ export async function probeService(svc: DiscoveredService, fetchImpl: typeof fet
       headers.Authorization = 'Basic ' + Buffer.from(`opencode:${svc.password}`).toString('base64');
     }
     const res = await fetchImpl(`${svc.url}/_larpcode/settings`, { headers, signal: AbortSignal.timeout(2000) });
-    return res.status !== 401 && res.status !== 403 && res.status !== 404;
+    if (!res.ok) return false;
+    if (!/application\/json/.test(res.headers.get('content-type') || '')) return false;
+    const body = await res.json().catch(() => null) as unknown;
+    return !!body && typeof body === 'object' && !Array.isArray(body);
   } catch {
     return false;
   }
