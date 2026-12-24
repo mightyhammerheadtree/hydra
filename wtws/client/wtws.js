@@ -8,7 +8,7 @@
 //     ...
 //   </script>
 //
-// Protocol WTWS/1 (see ../protocol.go):
+// Protocol WTWS/1 (see ../session.ts):
 //   first bidi stream = control (HELLO, ASSOCIATE/RELEASE)
 //   later bidi streams = one TCP connection each (CONNECT frame + status byte)
 //   UDP payloads ride QUIC datagrams as [assocId u8][payload]
@@ -246,10 +246,25 @@ export class WtwsConnection {
 }
 
 // Connect and perform the HELLO handshake.
-// certHashB64: base64 SHA-256 of the server cert (self-signed pinning),
-// or pass serverCertificateHashes (ArrayBuffer values) directly.
+// certHashB64: base64 SHA-256 of the server cert (self-signed pinning).
+// Omit it to auto-fetch /wtws-hash.txt from the server origin (same-origin
+// zero-config), or pass serverCertificateHashes (ArrayBuffer values) directly.
 export async function connect({ url, certHashB64, serverCertificateHashes, token = '' } = {}) {
   if (!url) throw new Error('connect: url required');
+  // Zero-config pinning: with no hash passed, try the /wtws-hash.txt the
+  // WTWS server serves on its own origin (same-origin pages — including
+  // the demo — then need no client configuration at all). If that fails
+  // (cross-origin without CORS, or a real-cert server), proceed unpinned:
+  // real certificates validate normally and need no pin.
+  if (!serverCertificateHashes && !certHashB64) {
+    try {
+      const r = await fetch(new URL('/wtws-hash.txt', url));
+      if (r.ok) {
+        const h = (await r.text()).trim();
+        if (h) certHashB64 = h;
+      }
+    } catch { /* no pin available — proceed */ }
+  }
   if (!serverCertificateHashes && certHashB64) {
     serverCertificateHashes = [{ algorithm: 'sha-256', value: b64ToBytes(certHashB64) }];
   }

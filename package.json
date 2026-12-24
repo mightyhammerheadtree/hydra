@@ -1,26 +1,25 @@
 {
   "name": "wtws",
-  "version": "0.1.0",
-  "description": "WTWS \u2014 WebTransport WebSocket: TCP + UDP tunneling over a single WebTransport session. Embeddable browser client + zero-compile Node server (prebuilt native addon via npm).",
+  "version": "0.2.0",
+  "description": "WTWS — TCP + UDP tunneling over a single WebTransport session. TypeScript server (native QUIC addon) + single-file browser client.",
   "homepage": "https://github.com/mightyhammerheadtree/hydra",
   "license": "MIT",
   "type": "module",
   "engines": {
-    "node": ">=18"
+    "node": ">=22.18"
   },
   "scripts": {
-    "start": "node wtws/server.mjs",
-    "start:nanoweb": "node nanoweb/server.mjs",
-    "test": "node wtws/session_smoke.mjs && node nanoweb/test.mjs && node pulsar-wisp/test.mjs",
-    "test:nanoweb": "node nanoweb/test.mjs",
-    "start:pulsar-wisp": "node pulsar-wisp/server.mjs",
-    "test:pulsar-wisp": "node pulsar-wisp/test.mjs",
-    "start:nanoweb-pulsarwisp": "node nanoweb-pulsarwisp/server.mjs",
-    "bench": "node bench/run.mjs --gen 3"
+    "start": "node wtws/server.ts",
+    "test": "node --test wtws/test/session.test.ts",
+    "typecheck": "tsc --noEmit",
+    "udp-echo": "node wtws/udp-echo.ts"
   },
   "dependencies": {
-    "@webtransport-bun/webtransport": "^0.3.0",
-    "werift": "0.22.9"
+    "@webtransport-bun/webtransport": "^0.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.9.0"
   },
   "keywords": [
     "webtransport",
