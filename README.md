@@ -1,86 +1,75 @@
 # larpview
 
-**Your LarpCode desktop client, in a browser tab.**
+Your LarpCode desktop client, in a browser tab.
 
-The LarpCode server — whether it's the desktop app's managed service or a
-manual `larpcode serve` — already embeds and serves the exact desktop
-frontend. larpview doesn't re-implement any of that. It finds your running
-LarpCode server on this machine, verifies it really is LarpCode, and hands
-the browser tab over to the real client: every chat, every tool (file
-edits, terminal, diffs, MCP, plugins), egress controls, themes — all of it,
-identical to the desktop app, because it literally is the same app running
-on the same server.
+The LarpCode server already serves the exact desktop UI. larpview finds
+your running LarpCode server, verifies it really is LarpCode, and opens
+it in your browser already signed in — same chats, same tools (files,
+terminal, edits, everything server-side), because it is the same app on
+the same server. The desktop app keeps running alongside; both sync live.
 
-## Quickstart
+## Setup
+
+Requires: [Node.js](https://nodejs.org) ≥ 22.18, and LarpCode running —
+the desktop app, or `larpcode serve` in a terminal.
 
 ```sh
-npm start          # zero dependencies; Node ≥ 22.18
+git clone https://github.com/mightyhammerheadtree/larpview.git
+cd larpview
+npm start
 ```
 
-Open <http://127.0.0.1:3100/> — larpview looks for a running LarpCode
-desktop service and opens it automatically. Or bookmark
-<http://127.0.0.1:3100/open> to jump straight to the client.
+Then open <http://127.0.0.1:3100/> — it redirects straight into LarpCode,
+signed in. Bookmark <http://127.0.0.1:3100/open> to skip the landing page.
 
-No setup, no credentials to paste: discovery reads the registration file
-the desktop app maintains, and the client signs itself in exactly as it
-does inside the desktop app. Works on Windows, macOS and Linux — discovery covers each platform's desktop app-data directories across all channels, and `LARPVIEW_DISCOVERY_FILE` can point at a registration file anywhere else.
+No `npm install` needed to run (zero runtime dependencies). If nothing is
+found, the page says so: start the LarpCode desktop app (or
+`larpcode serve`) and reload. You can also enter a server URL + password
+on the landing page; it identity-checks the target before opening.
 
-## Using the desktop app and larpview at the same time
+Options: `node server.ts --host 127.0.0.1 --port 3100` (defaults shown).
 
-They're two windows on one server, so they sync live: send from one,
-the other updates. The desktop app is untouched — larpview spawns nothing
-and stores nothing. The one thing to avoid is prompting the *same chat*
-from both at the same moment; replies will interleave, which is confusing
-rather than harmful.
+## Notes
 
-## No desktop service running?
-
-Start the LarpCode desktop app, or run `larpcode serve` yourself, then
-reload the page. The landing page also has a manual form (URL + optional
-password) that verifies the target really is LarpCode before opening —
-plain OpenCode speaks the same API, so larpview warns if you point it at
-the wrong server (you can still open it deliberately).
-
-One data note: the desktop app keeps its sessions under its own
-application data directory, while a hand-started `larpcode serve` uses
-the CLI's default data directory. They can therefore hold different
-session lists. Discovery always prefers the desktop service; on first
-run the desktop app also offers to import sessions from an existing
-OpenCode install.
+- **Two clients, one server.** Desktop and tab sync live. Avoid prompting
+  the same chat from both at the same moment — replies interleave.
+- **Full power, minus OS chrome.** Everything the server does (files,
+  terminal, tools, MCP) works in the tab. Only Electron-shell extras
+  (open-in-other-app, reveal in Explorer/Finder, auto-update install)
+  can't exist in a browser.
+- **Desktop vs CLI data.** The desktop app and a hand-started
+  `larpcode serve` use different data directories and may hold different
+  sessions. Discovery always prefers the desktop service.
+- **Security.** Discovery (which holds the service password) only works
+  when bound to loopback. Keep the default bind; the manual form still
+  works for other setups.
 
 ## How it works
 
-- **`server.ts`** — the whole backend (zero dependencies):
-  - **Discovery**: finds the desktop service's registration file
-    (`service.json` in the state dirs, or `$LARPVIEW_DISCOVERY_FILE`),
-    checks the pid is alive, and *verifies identity* by probing the
-    LarpCode-only `/_larpcode/settings` route with the registration
-    password and requiring its actual JSON settings payload —
-    credentials alone can't distinguish LarpCode from OpenCode (shared
-    protocol), and neither can a status check (OpenCode's server
-    answers unknown paths with an HTML 200 SPA fallback). Results are cached briefly.
-  - **`/open`** 302-redirects to the discovered service via a freshly
-    minted pairing code (`/auth/connect/<code>`, minted with the
-    registration password), so the tab arrives already signed in
-    instead of on the app's pairing screen. Unknown paths (SPA deep
-    links like `/session/<id>`) redirect directly, path/query preserved.
-  - **`/discovery`** returns the verified service for the landing page.
-    Loopback-only and `no-store`: it carries the service password, so it
-    is never exposed beyond your own machine and never cached.
-  - Static serving for the landing page with ETag/304 revalidation and
-    gzip.
-- **`web/index.html`** — the landing page (single self-contained file):
-  auto-opens the discovered client, and offers the manual server form
-  with identity verification.
+- `server.ts` — finds the desktop service registration
+  (`service[-<channel>].json` under the platform app-data dirs, all
+  channels; `$LARPVIEW_DISCOVERY_FILE` overrides), checks the pid is
+  alive, and verifies LarpCode identity via its JSON settings payload
+  (OpenCode shares the protocol and answers unknown paths with an HTML
+  200, so status/credentials alone can't distinguish them).
+- `/open` mints a single-use pairing code with the registration
+  password and redirects through `/auth/connect/<code>` — the tab
+  arrives signed in. Unknown paths (SPA deep links) redirect directly.
+- `web/index.html` — the landing page: auto-opens the client, plus the
+  manual server form. After the redirect, the tab talks only to LarpCode.
 
-After the redirect, the tab talks only to your LarpCode server — the
-same frontend, the same sign-in flow, the same updates as the desktop.
+Works on Windows, macOS and Linux.
 
 ## Development
 
 ```sh
-npm test           # discovery (incl. identity rejection) + server/redirect tests
+npm install        # dev-only: TypeScript + Node types (tests/typecheck)
+npm test
 npm run typecheck
 ```
 
-`server.ts` runs directly on Node ≥ 22.18 type stripping; no build step.
+Runs directly on Node's built-in TypeScript stripping; no build step.
+
+## License
+
+MIT

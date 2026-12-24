@@ -11,9 +11,7 @@
     "forceConsistentCasingInFileNames": true,
     "types": [
       "node"
-    ],
-    "allowJs": true,
-    "checkJs": false
+    ]
   },
   "include": [
     "server.ts",

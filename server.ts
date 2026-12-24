@@ -3,27 +3,19 @@
 //
 //   node server.ts [--host 127.0.0.1] [--port 3100]
 //
-// Zero required flags. The LarpCode server (the desktop app's managed
-// service, or a manual `larpcode serve`) already embeds and serves the
-// exact desktop frontend, so larpview doesn't re-implement any of it:
-// its job is to find that server and hand the browser over to it.
-// GET /open 302-redirects to the discovered service via a freshly
-// minted pairing code (/auth/connect/<code>), so the tab arrives signed
-// in instead of on the app's pairing screen; unknown paths (SPA deep
-// links) redirect directly, and the landing page at / auto-opens /open.
-// The browser ends up on LarpCode's own origin, so the desktop app and
-// the browser tab are simply two clients of the same server, syncing
-// live, with larpview itself spawning and storing nothing.
+// The LarpCode server (desktop service or `larpcode serve`) already
+// serves the exact desktop frontend, so larpview only finds it and
+// hands the browser over: GET /open 302s through a freshly minted
+// pairing code (/auth/connect/<code>) so the tab arrives signed in;
+// unknown paths (SPA deep links) redirect directly. The browser ends
+// up on LarpCode's origin — desktop and tab are two clients of one
+// server; larpview spawns and stores nothing.
 //
-// Auto-discovery: the desktop app records {url, password, pid} in a
-// registration file under its state directory. When bound to loopback,
-// this server reads that file (see discoverLarpcodeService), verifies
-// the endpoint really is LarpCode (probeService checks the LarpCode-only
-// /_larpcode/settings route — OpenCode speaks the same /api/* protocol
-// and must not win auto-discovery), and exposes it at GET /discovery.
-// Override the search with LARPVIEW_DISCOVERY_FILE=<registration json>.
-// Everything else is static files from web/ (just the landing page now)
-// with ETag revalidation and gzip.
+// Discovery (loopback bind only): reads the desktop's registration
+// file, verifies the endpoint really is LarpCode (probeService
+// requires the JSON payload of the LarpCode-only /_larpcode/settings
+// route), exposes it at GET /discovery. Override the search with
+// LARPVIEW_DISCOVERY_FILE. Static files served with ETag + gzip.
 //
 // Runs directly on Node ≥ 22.18 (built-in type stripping); no build step.
 import http from 'node:http';

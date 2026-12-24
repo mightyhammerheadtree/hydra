@@ -2,7 +2,7 @@
   "name": "larpview",
   "version": "0.2.0",
   "description": "Your LarpCode desktop client in a browser tab \u2014 finds the running LarpCode service and hands the tab to its real UI",
-  "homepage": "https://github.com/mightyhammerheadtree/hydra",
+  "homepage": "https://github.com/mightyhammerheadtree/larpview",
   "license": "MIT",
   "type": "module",
   "engines": {
