@@ -235,9 +235,9 @@ async function suite(label, urls, stopFn) {
 async function main() {
   // 1. Rust core on three ports — Linux only (epoll reactor), and only
   //    when the binary has actually been built.
-  const coreBin = path.join(__dirname, 'core', 'target', 'release', 'hydra-core');
-  if (process.platform === 'linux' && fs.existsSync(coreBin)) {
-    const core = spawn('./core/target/release/hydra-core', ['--ports', '8580,8581,8582', '--workers', '2'], {
+  const coreBin = path.join(__dirname, 'core', 'target', 'release', 'hydra-core' + (process.platform === 'win32' ? '.exe' : ''));
+  if ((process.platform === 'linux' || process.platform === 'win32') && fs.existsSync(coreBin)) {
+    const core = spawn('./core/target/release/hydra-core' + (process.platform === 'win32' ? '.exe' : ''), ['--ports', '8580,8581,8582', '--workers', '2'], {
       cwd: __dirname,
       stdio: ['ignore', 'ignore', 'ignore'],
     });
@@ -245,7 +245,7 @@ async function main() {
     await suite('RUST CORE', ['ws://127.0.0.1:8580/hydra', 'ws://127.0.0.1:8581/hydra', 'ws://127.0.0.1:8582/hydra']);
     core.kill();
   } else {
-    console.log('SKIPPED RUST CORE: hydra-core (Rust) requires Linux (epoll reactor) and a built core/target/release/hydra-core.');
+    console.log('SKIPPED RUST CORE: hydra-core (Rust) requires a built core/target/release/hydra-core binary.');
   }
 
   // 2. JS edge server on three ports — cross-platform (pure Node).

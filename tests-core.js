@@ -17,8 +17,8 @@
 // so it only runs on Linux. On Windows/macOS just skip these tests instead
 // of crashing — run tests.js / tests-hydra-edge.js / tests-sdk.js (the
 // cross-platform Node edge) instead.
-if (process.platform !== 'linux') {
-  console.log('SKIPPED: hydra-core (Rust) tests require Linux (epoll reactor).');
+if (process.platform !== 'linux' && process.platform !== 'win32') {
+  console.log('SKIPPED: hydra-core (Rust) tests require Linux or Windows with a built binary.');
   console.log('         On Windows, run the Node edge tests instead:');
   console.log('           node tests.js');
   console.log('           node tests-hydra-edge.js');
@@ -30,7 +30,7 @@ if (process.platform !== 'linux') {
 {
   const fs = require('fs');
   const path = require('path');
-  const bin = path.join(__dirname, 'core', 'target', 'release', 'hydra-core');
+  const bin = path.join(__dirname, 'core', 'target', 'release', 'hydra-core' + (process.platform === 'win32' ? '.exe' : ''));
   if (!fs.existsSync(bin)) {
     console.log('SKIPPED: hydra-core binary not found at core/target/release/hydra-core.');
     console.log('         Build it first (Linux only): cargo build --release --manifest-path core/Cargo.toml');
@@ -286,7 +286,7 @@ function parseHydraBatch(buf) {
 async function main() {
   await startEcho();
   await startOrigin();
-  const core = spawn('./target/release/hydra-core', ['--ports', PORTS.join(','), '--workers', '4'], {
+  const core = spawn('./target/release/hydra-core' + (process.platform === 'win32' ? '.exe' : ''), ['--ports', PORTS.join(','), '--workers', '4'], {
     cwd: __dirname + '/core',
     stdio: ['ignore', 'pipe', 'pipe'],
   });

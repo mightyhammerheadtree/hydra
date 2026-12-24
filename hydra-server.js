@@ -1805,6 +1805,7 @@ if (require.main === module) {
     console.log('  Hydra v' + VERSION + ' - domain-less web proxy backend');
     console.log('  ---------------------------------------------------');
     for (const a of addrs) console.log('  UI   :  http://' + a + ':' + PORT + '/');
+    for (const a of addrs) console.log('  HYDRA:  ws://' + a + ':' + PORT + '/hydra');
     for (const a of addrs) console.log('  WISP :  ws://' + a + ':' + PORT + '/wisp');
     console.log('  Stats:  http://127.0.0.1:' + PORT + '/api/stats');
     console.log('  Tip  :  hydra.html can also be opened as a local file');
