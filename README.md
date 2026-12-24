@@ -131,6 +131,19 @@ npm run test:pulsar-wisp
 See [`pulsar-wisp/README.md`](pulsar-wisp/README.md) for the architecture
 and an honest WTWS/Pulsar/WISP/pulsar-wisp comparison.
 
+## nanoweb over pulsar-wisp
+
+`nanoweb-pulsarwisp/` runs the same nanoweb client/helper stack over
+pulsar-wisp instead of WTWS (`npm run start:nanoweb-pulsarwisp`).
+
+## Benchmark
+
+`bench/` races the two nanoweb architectures (WTWS vs pulsar-wisp) against
+simulated youtube/yewtu.be/bing/chatgpt/discord/now.gg archetypes over three
+improvement generations: support coverage, graph-load speed, and bulk
+transfer. Findings in [`bench/RESULTS.md`](bench/RESULTS.md) — including a
+>4 MiB pulsar-wisp download deadlock found and fixed along the way.
+
 ## Tests
 
 ```bash

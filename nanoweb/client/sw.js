@@ -1,8 +1,15 @@
-// nanoweb service worker — route /p/<b64url(targetURL)> requests through WTWS.
+// nanoweb service worker — route proxied requests through WTWS.
 //
 // Flow: page fetch -> this SW -> WTWS TCP stream to the loopback app helper
-// (127.0.0.1:appPort on the server machine) -> GET /fetch?u=<target> ->
-// helper returns the target body (HTML already link-rewritten server-side).
+// (127.0.0.1:appPort on the server machine) -> /fetch?u=<target> -> helper
+// returns the target body (HTML/CSS already link-rewritten server-side).
+//
+// Routing: NWCodec.decideRoute() — /p/ URLs decode directly; from a proxied
+// page, same-origin fetch/XHR/EventSource paths and same-target-origin
+// absolute URLs are also tunneled (this is what makes in-page API calls and
+// SSE work). Methods, Range/conditional headers and bodies are forwarded;
+// responses are STREAMED (SSE and slow downloads get first-byte latency,
+// not full-buffer latency). WebSocket cannot be intercepted by a SW.
 //
 // Config (WTWS url/hash/token + app port) arrives via postMessage from the
 // page; the SW keeps one WTWS session open and multiplexes requests as TCP
@@ -60,31 +67,67 @@ async function getConn(c) {
   }
 }
 
-async function readAll(readable) {
-  const reader = readable.getReader();
-  const chunks = [];
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value && value.length) chunks.push(value);
-  }
-  const total = chunks.reduce((a, c) => a + c.length, 0);
-  const out = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { out.set(c, off); off += c.length; }
+function concat2(a, b) {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
   return out;
 }
 
-async function handle(request) {
-  const u = new URL(request.url);
-  const idx = u.pathname.indexOf('/p/');
-  if (idx < 0) return undefined; // not a nanoweb route; browser default
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
-    return new Response('nanoweb-wtws: only GET is supported in v1 (form POSTs are not proxied yet).', {
-      status: 405, headers: { 'content-type': 'text/plain' },
-    });
+function pickHeaders(h) {
+  const out = {};
+  const chunked = /chunked/i.test(h['transfer-encoding'] || '');
+  for (const k of ['content-type', 'content-range', 'accept-ranges', 'etag', 'last-modified', 'cache-control', 'expires', 'vary']) {
+    if (h[k] !== undefined) out[k] = h[k];
   }
-  const target = NWCodec.decode(u.pathname.slice(idx + 3));
+  // content-length is only truthful for identity framing (makeBodyStream
+  // dechunks, so a chunked helper response has no usable length here).
+  if (!chunked && h['content-length'] !== undefined) out['content-length'] = h['content-length'];
+  // set-cookie is a forbidden response header in service workers and is
+  // dropped by the fetch spec; cookie sessions therefore ride on the
+  // forwarded Cookie request header instead.
+  return out;
+}
+
+// Read the helper's response head, then stream the body through untouched.
+async function streamResponse(readable, cleanup) {
+  const reader = readable.getReader();
+  let buf = new Uint8Array(0);
+  let head = null;
+  while (!head) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value && value.length) buf = concat2(buf, value);
+    head = NWHttp.parseResponseHead(buf);
+    if (!head && buf.length > 262144) throw new Error('helper response headers too large');
+  }
+  if (!head) {
+    cleanup();
+    throw new Error('helper closed without a response');
+  }
+  const respHeaders = pickHeaders(head.headers);
+  if (head.status === 204 || head.status === 205 || head.status === 304) {
+    try { await reader.cancel(); } catch { /* ignore */ }
+    cleanup();
+    return new Response(null, { status: head.status, headers: respHeaders });
+  }
+  const inner = NWHttp.makeBodyStream(reader, head.headers, head.rest);
+  const innerReader = inner.getReader();
+  const outer = new ReadableStream({
+    async pull(ctrl) {
+      const { done, value } = await innerReader.read();
+      if (done) { cleanup(); ctrl.close(); return; }
+      if (value && value.length) ctrl.enqueue(value);
+    },
+    cancel(reason) {
+      cleanup();
+      return innerReader.cancel(reason).catch(() => {});
+    },
+  });
+  return new Response(outer, { status: head.status, headers: respHeaders });
+}
+
+async function handle(request, target) {
   const c = await getConfig();
   if (!c) {
     return new Response('nanoweb-wtws: service worker has no WTWS config yet — reload the nanoweb page.', {
@@ -93,23 +136,40 @@ async function handle(request) {
   }
   const conn = await getConn(c);
   const tcp = await conn.openTCP(c.appHost || '127.0.0.1', Number(c.appPort || 18080));
+  const method = (request.method || 'GET').toUpperCase();
+  let body = null;
+  if (method !== 'GET' && method !== 'HEAD') {
+    try {
+      const ab = await request.arrayBuffer();
+      if (ab.byteLength) body = new Uint8Array(ab);
+    } catch { /* bodyless */ }
+  }
   const path = '/fetch?u=' + encodeURIComponent(target);
-  await tcp.write(
-    `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: nanoweb-wtws\r\nConnection: close\r\n\r\n`
-  );
-  const bytes = await readAll(tcp.readable);
-  await tcp.close().catch(() => {});
-  const parsed = NWHttp.parseResponse(bytes);
-  const nullBody = parsed.status === 204 || parsed.status === 205 || parsed.status === 304;
-  return new Response(nullBody ? null : parsed.body, {
-    status: parsed.status,
-    headers: { 'content-type': parsed.headers['content-type'] || 'application/octet-stream' },
-  });
+  let head = `${method} ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: nanoweb-wtws\r\nConnection: close\r\n`;
+  for (const h of ['range', 'content-type', 'if-none-match', 'if-modified-since', 'cookie']) {
+    const v = request.headers.get(h);
+    if (v) head += `${h}: ${v}\r\n`;
+  }
+  if (body) head += `content-length: ${body.length}\r\n`;
+  head += '\r\n';
+  await tcp.write(head);
+  if (body && body.length) await tcp.write(body);
+  return streamResponse(tcp.readable, () => { tcp.close().catch(() => {}); });
 }
 
 self.addEventListener('fetch', (e) => {
-  if (!e.request.url.includes('/p/')) return;
-  e.respondWith(handle(e.request).catch((err) =>
+  e.respondWith((async () => {
+    let clientUrl = '';
+    try {
+      const client = e.clientId ? await self.clients.get(e.clientId) : null;
+      clientUrl = client ? client.url : (e.request.referrer || '');
+    } catch {
+      clientUrl = e.request.referrer || '';
+    }
+    const target = NWCodec.decideRoute(e.request.url, clientUrl, e.request.method);
+    if (!target) return fetch(e.request); // not ours: browser/network default
+    return handle(e.request, target);
+  })().catch((err) =>
     new Response('nanoweb-wtws error: ' + ((err && err.message) || err), {
       status: 502, headers: { 'content-type': 'text/plain' },
     })

@@ -14,7 +14,9 @@
     "test": "node wtws/session_smoke.mjs && node nanoweb/test.mjs && node pulsar-wisp/test.mjs",
     "test:nanoweb": "node nanoweb/test.mjs",
     "start:pulsar-wisp": "node pulsar-wisp/server.mjs",
-    "test:pulsar-wisp": "node pulsar-wisp/test.mjs"
+    "test:pulsar-wisp": "node pulsar-wisp/test.mjs",
+    "start:nanoweb-pulsarwisp": "node nanoweb-pulsarwisp/server.mjs",
+    "bench": "node bench/run.mjs --gen 3"
   },
   "dependencies": {
     "@webtransport-bun/webtransport": "^0.3.0",

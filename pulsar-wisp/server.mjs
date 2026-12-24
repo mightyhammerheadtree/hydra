@@ -37,7 +37,7 @@ import { loadOrCreateCert } from '../wtws/cert.mjs';
 import { isDeniedIp } from '../wtws/session.mjs';
 import {
   WISP, CLOSE_REASON, TCP_CHUNK, MAX_FRAME_PAYLOAD,
-  encodePacket, decodePacket, decodeConnect, encodeContinue, encodeClose, encodeData,
+  encodePacket, decodePacket, decodeConnect, encodeContinue, decodeContinue, encodeClose, encodeData,
   DEFAULT_UFRAG, DEFAULT_PWD, DEFAULT_SCTP_PORT,
 } from './client/wisp.js';
 
@@ -144,6 +144,7 @@ class WispEndpoint {
     const s = this.streams.get(id);
     if (!s) return;
     this.streams.delete(id);
+    s.txQueue.length = 0;
     try { s.socket.destroy(); } catch { /* ignore */ }
     if (notify) this._send(encodeClose(id, reason));
   }
@@ -162,9 +163,48 @@ class WispEndpoint {
     try { pkt = decodePacket(bytes); } catch { return; }
     if (pkt.type === WISP.CONNECT) this._onConnect(pkt);
     else if (pkt.type === WISP.DATA) this._onData(pkt);
+    else if (pkt.type === WISP.CONTINUE) this._onContinue(pkt);
     else if (pkt.type === WISP.CLOSE) this._closeStream(pkt.streamId, pkt.payload[0] ?? 0x01, { notify: false });
-    // CONTINUE from client: advisory only in v1 (server→client flow is
-    // bounded by DataChannel bufferedAmount backpressure instead).
+  }
+  _onContinue(pkt) {
+    const stream = this.streams.get(pkt.streamId);
+    if (!stream || stream.kind === 'udp' || stream.dead) return;
+    // Client (receiver) granted a fresh window: CONTINUE resets per spec.
+    stream.txCredits = decodeContinue(pkt.payload);
+    this._flushTx(stream);
+  }
+  _flushTx(stream) {
+    // Paced pump: feed SCTP only while its send buffer is below a high-water
+    // mark. Blasting hundreds of 16KB WISP packets at once fragments into
+    // thousands of 1200B UDP datagrams; on bursty paths that overflows socket
+    // buffers, triggers SCTP timeouts, and collapses werift's cwnd to a
+    // single segment (measured ~0.3MiB/s before pacing). Pacing on
+    // bufferedAmount keeps the flight smooth and the congestion window open.
+    if (stream.pumping || stream.dead) return;
+    stream.pumping = true;
+    const step = () => {
+      if (stream.dead || !this.streams.has(stream.id)) { stream.pumping = false; return; }
+      while (stream.txQueue.length && stream.txCredits > 0 && this.channel.bufferedAmount < 262144) {
+        stream.txCredits--;
+        this._send(encodeData(stream.id, stream.txQueue.shift()));
+      }
+      if (stream.txQueue.length < 256 && stream.socket) {
+        try { stream.socket.resume(); } catch { /* ignore */ }
+      }
+      if (stream.sourceEnded && stream.txQueue.length === 0) {
+        // Target socket ended AND every queued piece is on the wire:
+        // only now is it safe to CLOSE (closing earlier drops the paced tail).
+        stream.pumping = false;
+        this._closeStream(stream.id, CLOSE_REASON.VOLUNTARY);
+        return;
+      }
+      if (stream.txQueue.length && stream.txCredits > 0) {
+        setTimeout(step, 1); // SCTP send buffer full: retry as DTLS drains it
+      } else {
+        stream.pumping = false; // credit-bound or drained: next CONTINUE re-pumps
+      }
+    };
+    step();
   }
   _onConnect(pkt) {
     const id = pkt.streamId;
@@ -180,6 +220,7 @@ class WispEndpoint {
     const stream = {
       id, kind: dest.kind, host: dest.host, port: dest.port,
       socket: null, connected: false, queue: [], returned: 0, dead: false,
+      txCredits: INITIAL_BUFFER_PACKETS, txQueue: [], pumping: false, sourceEnded: false,
     };
     this.streams.set(id, stream);
     this._dial(stream);
@@ -222,13 +263,17 @@ class WispEndpoint {
       if (stream.dead || !this.streams.has(stream.id)) return;
       const bytes = new Uint8Array(chunk);
       for (let off = 0; off < bytes.length; off += TCP_CHUNK) {
-        this._send(encodeData(stream.id, bytes.subarray(off, Math.min(off + TCP_CHUNK, bytes.length))));
+        // Credit-gated + paced: pieces queue here and _flushTx feeds SCTP
+        // only within the client's CONTINUE window and below the SCTP
+        // bufferedAmount high-water mark. The socket pauses when the queue
+        // grows past 512 pieces (8MiB) and resumes as it drains.
+        stream.txQueue.push(bytes.subarray(off, Math.min(off + TCP_CHUNK, bytes.length)));
       }
-      if (this.channel.bufferedAmount > 4 * 1024 * 1024) sock.pause();
+      if (stream.txQueue.length > 512) { try { sock.pause(); } catch { /* ignore */ } }
+      this._flushTx(stream);
     });
-    sock.on('drain', () => {});
-    sock.on('end', () => this._closeStream(stream.id, CLOSE_REASON.VOLUNTARY));
-    sock.on('close', () => { if (stream.connected) this._closeStream(stream.id, CLOSE_REASON.VOLUNTARY); });
+    sock.on('end', () => { stream.sourceEnded = true; this._flushTx(stream); });
+    sock.on('close', () => { if (stream.connected) { stream.sourceEnded = true; this._flushTx(stream); } });
     sock.on('error', (e) => this._closeStream(stream.id, stream.connected ? CLOSE_REASON.NETWORK_ERROR : reasonFor(e)));
     try {
       await new Promise((resolve, reject) => {

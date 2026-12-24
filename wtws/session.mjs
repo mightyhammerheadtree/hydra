@@ -140,14 +140,34 @@ async function resolveAllowed(host, cfg) {
 }
 
 function dialTCP(host, port, cfg) {
-  return resolveAllowed(host, cfg).then((ips) => new Promise((resolve, reject) => {
+  return resolveAllowed(host, cfg).then((ips) => {
     const timeoutMs = cfg.dialTimeoutMs || 10000;
-    const socket = net.connect({ host: ips[0], port });
-    const timer = setTimeout(() => { socket.destroy(new Error('connect timeout')); }, timeoutMs);
-    const onErr = (e) => { clearTimeout(timer); reject(e); };
-    socket.once('error', onErr);
-    socket.once('connect', () => { clearTimeout(timer); socket.removeListener('error', onErr); resolve(socket); });
-  }));
+    const sockets = [];
+    // Happy-eyeballs style race: try every resolved address in parallel and
+    // keep the first that connects (Gen3: previously only ips[0] was tried,
+    // so a dead first address cost the full dial timeout).
+    const attempts = ips.map((ip) => new Promise((resolve, reject) => {
+      const socket = net.connect({ host: ip, port });
+      sockets.push(socket);
+      const timer = setTimeout(() => { socket.destroy(new Error('connect timeout')); }, timeoutMs);
+      const onErr = (e) => { clearTimeout(timer); reject(e); };
+      socket.once('error', onErr);
+      socket.once('connect', () => {
+        clearTimeout(timer);
+        socket.removeListener('error', onErr);
+        try { socket.setNoDelay(true); } catch { /* ignore */ } // tunnel latency: no Nagle delay on small requests
+        resolve(socket);
+      });
+    }));
+    return Promise.any(attempts)
+      .then((winner) => {
+        for (const s of sockets) {
+          if (s !== winner) { try { s.destroy(); } catch { /* ignore */ } }
+        }
+        return winner;
+      })
+      .catch((err) => { throw (err && err.errors && err.errors[0]) || new Error('connect failed'); });
+  });
 }
 
 function dialUDP(host, port, cfg) {
