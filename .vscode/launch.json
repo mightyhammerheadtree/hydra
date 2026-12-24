@@ -1,0 +1,75 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Hydra Server (Node, port 8080)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/hydra-server.js",
+      "args": ["8080"],
+      "env": {
+        "HYDRA_HOST": "0.0.0.0"
+      },
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "skipFiles": ["<node_internals>/**"]
+    },
+    {
+      "name": "Hydra Server (Node, with --auth)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/hydra-server.js",
+      "args": ["8080", "--auth", "${input:hydraAuth}"],
+      "env": {
+        "HYDRA_HOST": "0.0.0.0"
+      },
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "skipFiles": ["<node_internals>/**"]
+    },
+    {
+      "name": "Run Node Edge Tests (tests.js)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/tests.js",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "skipFiles": ["<node_internals>/**"]
+    },
+    {
+      "name": "Run HYDRA Edge Tests (tests-hydra-edge.js)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/tests-hydra-edge.js",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "skipFiles": ["<node_internals>/**"]
+    },
+    {
+      "name": "Run SDK Tests (tests-sdk.js, JS edge)",
+      "type": "node",
+      "request": "launch",
+      "program": "${workspaceFolder}/tests-sdk.js",
+      "console": "integratedTerminal",
+      "internalConsoleOptions": "neverOpen",
+      "skipFiles": ["<node_internals>/**"]
+    },
+    {
+      "name": "Attach to running Hydra (port 9229)",
+      "type": "node",
+      "request": "attach",
+      "port": 9229,
+      "restart": true,
+      "skipFiles": ["<node_internals>/**"]
+    }
+  ],
+  "inputs": [
+    {
+      "id": "hydraAuth",
+      "type": "promptString",
+      "description": "Hydra --auth secret (clients must pass ?key=<this> / SDK auth option)",
+      "default": "dev-secret-change-me",
+      "password": true
+    }
+  ]
+}
