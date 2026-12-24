@@ -96,6 +96,44 @@ other devices/VMs to reach it; it's not needed for `127.0.0.1` alone.
 > `node hydra-server.js 8080 --auth "a-long-random-secret"`.
 > Clients then connect with `?key=<secret>` (the SDK takes an `auth` option).
 
+### Rust core on Windows (native, experimental)
+
+You can also build and run the Rust core itself on Windows — it has an
+experimental WSAPoll backend (Linux/epoll remains the flagship target;
+the Linux build under WSL2 also works).
+
+```powershell
+# once: install Rust (https://rustup.rs) plus the MSVC build tools it
+# asks for (Visual Studio Build Tools -> "Desktop development with C++"),
+# then reopen the terminal so `cargo` is on PATH
+
+cargo build --release --manifest-path core\Cargo.toml
+
+# run it (binds 0.0.0.0:8080 by default, so LAN devices can connect;
+# allow the Windows Firewall prompt on private networks)
+.\core\target\release\hydra-core.exe --auth "a-long-random-secret"
+
+# validate the native build (stop the server above first if ports collide)
+node tests-core.js
+```
+
+From any device on your LAN (same Wi-Fi/network as this PC):
+
+- Browser UI: `http://<this-PC-LAN-IP>:8080/` (find the IP with
+  `ipconfig`, or from the `UI :` / `HYDRA :` lines the server prints).
+  If the UI asks for an access key (gear menu), enter the same secret.
+- HYDRA websocket (SDK): `ws://<this-PC-LAN-IP>:8080/hydra?key=a-long-random-secret`
+- WISP websocket: `ws://<this-PC-LAN-IP>:8080/wisp?key=a-long-random-secret`
+
+Notes: `--auth` is also readable from the `HYDRA_AUTH` environment
+variable. Incoming connections are plaintext `ws://`/`http://` — fine on
+a trusted LAN; for internet access put it behind a TLS reverse proxy
+(Caddy/nginx) or a VPN (e.g. Tailscale), keep `--auth` on, and consider
+`--deny-private` so clients can't reach your LAN/cloud-metadata
+addresses through the proxy. (If the native build fails to compile,
+that's a bug in the experimental backend — the Node edge and the WSL2
+Linux build both work on Windows today.)
+
 ### 4. Run the tests
 
 - **VS Code tasks:** *Tasks: Run Task* → **“Hydra: Run all cross-platform
@@ -107,13 +145,12 @@ other devices/VMs to reach it; it's not needed for `127.0.0.1` alone.
   npm test                 # tests.js + tests-hydra-edge.js + tests-sdk.js
   npm run test:node        # just tests.js (22 tests)
   npm run test:edge        # just tests-hydra-edge.js (6 tests)
-  npm run test:sdk         # SDK tests (Rust part auto-skips on Windows)
+  npm run test:sdk         # SDK tests (Rust part runs if the core binary is built)
   ```
 
-Expected on Windows: all JS-edge tests pass; `tests-sdk.js` prints
-`SKIPPED RUST CORE: ... requires Linux` and still passes the JS-edge suite;
-`node tests-core.js` prints a `SKIPPED` message and exits 0. That skip is
-by design, not a failure.
+Expected on Windows: all JS-edge tests pass. The Rust-core suites print
+`SKIPPED ...` and exit 0 when no core binary has been built yet; after a
+native Windows build (below) they run against it instead.
 
 ### Terminal equivalent (no VS Code needed)
 
@@ -166,16 +203,17 @@ bun hydra-edge-bun.js 8080
 
 | | Node edge (`hydra-server.js`) | Bun edge | Rust core (`core/`) |
 |---|---|---|---|
-| Windows | ✅ | ✅ if Bun installed | ❌ (epoll/Unix APIs) |
+| Windows | ✅ | ✅ if Bun installed | ⚠️ experimental (WSAPoll backend) |
 | macOS | ✅ | ✅ if Bun installed | ❌ (epoll/Unix APIs) |
 | Linux | ✅ | ✅ if Bun installed | ✅ (build with cargo) |
 | Needs install | Node ≥ 18 only | Bun ≥ 1.0 | Rust toolchain for building |
 
-The Rust core intentionally uses a hand-rolled Linux epoll reactor with
-`std::os::unix` sockets — that's why it can't run on Windows/macOS, and why
-`tests-core.js` / the Rust half of `tests-sdk.js` skip there instead of
-crashing. For Windows development use the Node edge (or use WSL2/Linux for
-the Rust core).
+The Rust core uses a hand-rolled epoll reactor on Linux (the flagship
+target). A `cfg(windows)` WSAPoll backend now presents the same reactor
+API on Windows (experimental — see "Rust core on Windows (native)"
+above); macOS still uses the Node/Bun edges. `tests-core.js` / the Rust
+half of `tests-sdk.js` run wherever a built binary exists and skip
+cleanly elsewhere instead of crashing.
 
 ---
 
