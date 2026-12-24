@@ -69,7 +69,3 @@ npm run typecheck
 ```
 
 Runs directly on Node's built-in TypeScript stripping; no build step.
-
-## License
-
-MIT
