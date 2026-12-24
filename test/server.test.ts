@@ -10,8 +10,20 @@ import os from 'node:os';
 import path from 'node:path';
 import { startStaticServer } from '../server.ts';
 
-async function fakeLarpcode(): Promise<{ url: string; close: () => void }> {
+async function fakeLarpcode(opts: { pairCode?: string | null } = {}): Promise<{ url: string; close: () => void }> {
+  const pairCode = opts.pairCode === undefined ? 'pair123' : opts.pairCode;
+  const want = 'Basic ' + Buffer.from('opencode:pw').toString('base64');
   const server = http.createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/api/pair') {
+      if (pairCode && req.headers.authorization === want) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: pairCode, expires_in: 300 }));
+      } else {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ message: 'unauthorized' }));
+      }
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ version: '0.0.0', hostname: 'fake' }));
   });
@@ -95,7 +107,22 @@ test('/open redirects to the discovered LarpCode service', async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/open`, { redirect: 'manual' });
     assert.equal(res.status, 302);
-    assert.equal(res.headers.get('location'), fake.url + '/', 'redirects to the service root (its embedded UI)');
+    assert.equal(res.headers.get('location'), fake.url + '/auth/connect/pair123', 'redirects through pairing so the tab arrives signed in');
+    await res.text();
+  } finally {
+    srv.close();
+    fake.close();
+  }
+});
+
+test('/open falls back to the service root when pairing mint fails', async () => {
+  const fake = await fakeLarpcode({ pairCode: null });
+  const srv = await startStaticServer({ host: '127.0.0.1', port: 0, discoveryDirs: [await registrationDir(fake.url)] });
+  const port = (srv.address() as { port: number }).port;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/open`, { redirect: 'manual' });
+    assert.equal(res.status, 302);
+    assert.equal(res.headers.get('location'), fake.url + '/', 'unpaired redirect to the service root');
     await res.text();
   } finally {
     srv.close();
