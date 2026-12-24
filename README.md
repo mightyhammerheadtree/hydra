@@ -55,8 +55,10 @@ OpenCode install.
     (`service.json` in the state dirs, or `$LARPVIEW_DISCOVERY_FILE`),
     checks the pid is alive, and *verifies identity* by probing the
     LarpCode-only `/_larpcode/settings` route with the registration
-    password — credentials alone can't distinguish LarpCode from
-    OpenCode, since they share the protocol. Results are cached briefly.
+    password and requiring its actual JSON settings payload —
+    credentials alone can't distinguish LarpCode from OpenCode (shared
+    protocol), and neither can a status check (OpenCode's server
+    answers unknown paths with an HTML 200 SPA fallback). Results are cached briefly.
   - **`/open`** 302-redirects to the discovered service via a freshly
     minted pairing code (`/auth/connect/<code>`, minted with the
     registration password), so the tab arrives already signed in
