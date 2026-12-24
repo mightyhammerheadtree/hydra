@@ -110,3 +110,29 @@ test('/discovery serves validated credentials on loopback, hides them off-loopba
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('discovery rejects a plain opencode server even with valid credentials', async () => {
+  // Plain OpenCode accepts /api/info with the password, but has no
+  // /_larpcode/* routes — identity, not just credentials, is required.
+  const plain = http.createServer((req, res) => {
+    if (req.url?.startsWith('/_larpcode/')) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ message: 'not found' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ version: '9.9.9', hostname: 'fake-opencode' }));
+  });
+  await new Promise<void>((r) => plain.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${(plain.address() as { port: number }).port}`;
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'larpview-discovery-'));
+  await writeFile(path.join(dir, 'service.json'), reg(url, 'pw'));
+  const srv = await startStaticServer({ host: '127.0.0.1', port: 0, discoveryDirs: [dir] });
+  try {
+    const res = await fetch(`http://127.0.0.1:${(srv.address() as { port: number }).port}/discovery`);
+    assert.equal(res.status, 404, 'non-LarpCode server must not be auto-discovered');
+  } finally {
+    srv.close();
+    plain.close();
+  }
+});

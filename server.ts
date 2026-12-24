@@ -124,8 +124,13 @@ ${svc.password}`;
 }
 
 /**
- * True when the server accepts these credentials. Any reply other than
- * 401/403 counts (a booting server may answer 503 — right server, not ready).
+ * True when this is a LarpCode server that accepts these credentials.
+ * Identity matters, not just auth: a plain OpenCode server answers
+ * /api/info with the same Basic credentials (shared protocol and session
+ * format), so credentials alone would happily auto-connect larpview to
+ * the wrong client's data. /_larpcode/settings exists only on LarpCode:
+ * 404 there = not LarpCode, 401/403 = wrong credentials, anything else
+ * (including 503 while booting) = right server, maybe not ready yet.
  */
 export async function probeService(svc: DiscoveredService, fetchImpl: typeof fetch = fetch): Promise<boolean> {
   try {
@@ -133,8 +138,8 @@ export async function probeService(svc: DiscoveredService, fetchImpl: typeof fet
     if (svc.password) {
       headers.Authorization = 'Basic ' + Buffer.from(`opencode:${svc.password}`).toString('base64');
     }
-    const res = await fetchImpl(`${svc.url}/api/info`, { headers, signal: AbortSignal.timeout(2000) });
-    return res.status !== 401 && res.status !== 403;
+    const res = await fetchImpl(`${svc.url}/_larpcode/settings`, { headers, signal: AbortSignal.timeout(2000) });
+    return res.status !== 401 && res.status !== 403 && res.status !== 404;
   } catch {
     return false;
   }
@@ -142,8 +147,8 @@ export async function probeService(svc: DiscoveredService, fetchImpl: typeof fet
 
 /**
  * The live desktop service: the first registration (env file, then state
- * dirs) whose credentials the server actually accepts. Registrations with
- * wrong/stale passwords or unreachable servers are skipped.
+ * dirs) that verifies as LarpCode with its password. Registrations for
+ * plain OpenCode, wrong/stale passwords, or unreachable servers are skipped.
  */
 export async function discoverLarpcodeService(
   dirs: string[] = discoveryDirs(),

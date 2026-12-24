@@ -427,6 +427,15 @@ async function connect() {
     const info = await state.api.info();
     state._discoveryRetry = false;
     setConnState(`connected · ${info.hostname || ''} v${info.version || ''}`.trim(), 'connected');
+    // Identity: plain OpenCode speaks the same protocol, so /api/info alone
+    // doesn't prove this is LarpCode. /_larpcode/settings exists only there.
+    const isLarpcode = await state.api.larpcodeSettings().then(() => true).catch(() => false);
+    if (!isLarpcode) {
+      setConnState(`connected · NOT LarpCode · ${info.hostname || ''} v${info.version || ''}`.trim(), 'error');
+      notify('Connected server does not look like LarpCode (no /_larpcode endpoints). Point Settings at your LarpCode desktop service or `larpcode serve`.', true);
+    } else {
+      setConnState(`connected · LarpCode · ${info.hostname || ''} v${info.version || ''}`.trim(), 'connected');
+    }
     $('#server-label').textContent = s.baseUrl;
     await loadCatalogs();
     await loadSessions();
