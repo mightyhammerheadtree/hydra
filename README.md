@@ -62,6 +62,12 @@ So the whole flow can be just:
 npm start   # http://127.0.0.1:3100/ — auto-connects
 ```
 
+Discovery is self-validating: larpview probes each candidate registration
+against the server's `/api/info` and only accepts one whose password works
+(wrong/stale credentials are skipped). If a previously saved password ever
+goes stale (e.g. the desktop service restarted with a new one), the page
+re-discovers and retries once on a 401 before showing Settings.
+
 Notes: `larpcode serve` in the foreground binds the first free port from 4096
 upward and, unless `OPENCODE_PASSWORD` is set, generates a random password
 (printed next to the `server listening on …` line). Exotic installs can point
