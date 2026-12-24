@@ -176,6 +176,11 @@ test('static server serves the UI, blocks traversal, 404s misses', async () => {
     assert.equal(js.status, 200);
     assert.match(js.headers.get('content-type') || '', /javascript/);
 
+    const m3 = await fetch(base + '/m3svelte.js');
+    assert.equal(m3.status, 200, 'vendored m3svelte bundle is served');
+    assert.match(m3.headers.get('content-type') || '', /javascript/);
+    assert.ok((await m3.text()).includes('mount'), 'bundle exports mount()');
+
     const missing = await fetch(base + '/nope.txt');
     assert.equal(missing.status, 404);
 

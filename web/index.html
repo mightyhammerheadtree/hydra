@@ -4,20 +4,29 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>larpview</title>
+<script>
+  // Apply the saved theme before first paint (light is the default).
+  try {
+    if (localStorage.getItem('larpview.theme') === 'dark') document.documentElement.dataset.theme = 'dark';
+  } catch { /* ignore */ }
+</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="app">
-  <!-- 1 + 2: left bar. Top strip (options) sits above the chat history. -->
+  <!-- 1 + 2: left bar. Top strip (options) sits above the chat history.
+       Controls inside the slots are mounted by app.js from m3svelte.js
+       (vendored Material 3 components); they fall back to native elements
+       if the bundle fails to load. -->
   <aside id="sidebar">
     <div id="side-top">
       <div class="brand">larpview</div>
       <div class="side-actions">
-        <button id="btn-new" type="button" title="Start a new chat">+ New chat</button>
-        <button id="btn-settings" type="button" title="Settings">Settings</button>
+        <span id="btn-new-slot" class="slot"></span>
+        <span id="btn-settings-slot" class="slot"></span>
       </div>
     </div>
-    <div id="conn-state" class="disconnected">not connected</div>
+    <div id="conn-state">not connected</div>
     <nav id="history" aria-label="Chat history"></nav>
     <div id="side-foot"><span id="server-label"></span></div>
   </aside>
@@ -27,67 +36,64 @@
     <header id="session-bar">
       <div id="session-title">No chat selected</div>
       <div class="spacer"></div>
-      <select id="model-select" title="Model"></select>
-      <select id="agent-select" title="Agent"></select>
-      <button id="btn-compact" type="button" disabled title="Compact this session's context">Compact</button>
-      <button id="btn-stop" type="button" disabled title="Interrupt the running turn">Stop</button>
+      <span id="model-select-slot" class="slot"></span>
+      <span id="agent-select-slot" class="slot"></span>
+      <span id="btn-compact-slot" class="slot"></span>
+      <span id="btn-stop-slot" class="slot"></span>
     </header>
+    <div id="running-bar-slot"></div>
 
     <div id="messages" aria-live="polite"></div>
-    <div id="older-wrap"><button id="btn-older" type="button" hidden>Load older messages</button></div>
+    <div id="older-wrap"><span id="btn-older-slot" class="slot"></span></div>
     <div id="permissions"></div>
 
     <form id="composer">
       <input id="file-input" type="file" multiple hidden>
-      <button id="btn-attach" type="button" title="Attach files">+</button>
-      <button id="btn-commands" type="button" title="Slash commands">/</button>
-      <textarea id="input" rows="2" placeholder="Message LarpCode…  (Enter to send, Shift+Enter for newline, / for commands)"></textarea>
-      <button id="btn-send" type="submit">Send</button>
+      <span id="btn-attach-slot" class="slot"></span>
+      <span id="btn-commands-slot" class="slot"></span>
+      <span id="input-slot" class="slot grow"></span>
+      <span id="btn-send-slot" class="slot"></span>
     </form>
     <div id="attachments"></div>
   </main>
 </div>
 
 <dialog id="settings-dialog">
-  <form id="settings-form" method="dialog">
+  <div class="dialog-body">
     <h3>Settings</h3>
-    <label>LarpCode server URL
-      <input id="set-url" type="url" placeholder="http://127.0.0.1:4096" autocomplete="off">
-    </label>
-    <label>Directory (project folder on the server machine)
-      <input id="set-directory" placeholder="Empty = server working directory" autocomplete="off">
-    </label>
-    <label>Username
-      <input id="set-username" autocomplete="username">
-    </label>
-    <label>Password (only if the server sets one)
-      <input id="set-password" type="password" autocomplete="current-password">
-    </label>
+    <span id="set-url-slot" class="slot block"></span>
+    <span id="set-directory-slot" class="slot block"></span>
+    <span id="set-username-slot" class="slot block"></span>
+    <span id="set-password-slot" class="slot block"></span>
+    <label id="theme-row"><span id="theme-switch-slot" class="slot"></span><span>Dark mode</span></label>
     <div id="settings-status"></div>
     <div class="row-btns">
-      <button id="set-disconnect" type="button">Disconnect</button>
+      <span id="set-disconnect-slot" class="slot"></span>
       <span class="spacer"></span>
-      <button id="set-close" type="button">Close</button>
-      <button id="set-save" type="button" class="primary">Save &amp; connect</button>
+      <span id="set-close-slot" class="slot"></span>
+      <span id="set-save-slot" class="slot"></span>
     </div>
     <hr>
     <h4>LarpCode</h4>
     <div id="larp-settings" class="muted">Connect to load server settings.</div>
     <div class="row-btns">
-      <button id="larp-egress" type="button">Egress status</button>
-      <button id="larp-backup" type="button">Export backup</button>
-      <button id="larp-reset" type="button">Reset limits</button>
+      <span id="larp-egress-slot" class="slot"></span>
+      <span id="larp-backup-slot" class="slot"></span>
+      <span id="larp-reset-slot" class="slot"></span>
     </div>
     <pre id="larp-output"></pre>
-  </form>
+  </div>
 </dialog>
 
 <dialog id="commands-dialog">
-  <h3>Commands</h3>
-  <div id="command-list"></div>
-  <div class="row-btns"><span class="spacer"></span><button id="commands-close" type="button">Close</button></div>
+  <div class="dialog-body">
+    <h3>Commands</h3>
+    <div id="command-list"></div>
+    <div class="row-btns"><span class="spacer"></span><span id="commands-close-slot" class="slot"></span></div>
+  </div>
 </dialog>
 
+<div id="snackbar-root"></div>
 <script type="module" src="app.js"></script>
 </body>
 </html>
