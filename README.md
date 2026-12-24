@@ -115,6 +115,22 @@ propagates). Reference implementations: `wtws/session.mjs` (Node, tested) and
 - Browsers need a secure context and WebTransport support (Chrome/Edge,
   Firefox, Safari 26.4+). With a real domain cert you can skip hash pinning.
 
+## pulsar-wisp (alternative transport)
+
+`pulsar-wisp/` is the same embeddable-relay idea with Pulsar's connecting
+(trust-free direct WebRTC to a bare IP:port, crafted SDP, pinned DTLS
+fingerprint — no signaling, no domain) carrying **WISP v1** framing instead
+of WTWS/1. Use it when you want WISP semantics/ecosystem compatibility or
+can't run the prebuilt WebTransport addon; WTWS remains the primary protocol.
+
+```bash
+npm run start:pulsar-wisp   # relay on UDP 4393 + demo page on :8081
+npm run test:pulsar-wisp
+```
+
+See [`pulsar-wisp/README.md`](pulsar-wisp/README.md) for the architecture
+and an honest WTWS/Pulsar/WISP/pulsar-wisp comparison.
+
 ## Tests
 
 ```bash
