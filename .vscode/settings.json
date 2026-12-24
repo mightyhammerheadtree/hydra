@@ -1,0 +1,23 @@
+{
+  "editor.formatOnSave": false,
+  "files.exclude": {
+    "**/node_modules": true,
+    "**/target": true,
+    "**/.git": true
+  },
+  "search.exclude": {
+    "**/node_modules": true,
+    "**/target": true,
+    "**/Cargo.lock": true
+  },
+  "javascript.updateImportsOnFileMove.enabled": "never",
+  "terminal.integrated.cwd": "${workspaceFolder}",
+  "rust-analyzer.check.command": "check",
+  "rust-analyzer.cargo.targetDir": "core/target",
+  "[jsonc]": {
+    "editor.defaultFormatter": "vscode.json-language-features"
+  },
+  "[json]": {
+    "editor.defaultFormatter": "vscode.json-language-features"
+  }
+}

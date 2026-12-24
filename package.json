@@ -1,0 +1,32 @@
+{
+  "name": "hydra",
+  "version": "1.0.0",
+  "description": "Domain-less proxy backend (HYDRA v1 + WISP v1) — a successor to pulsar / wisp protocol. Rust core (Linux) + Node/Bun edge servers + an embeddable browser client SDK.",
+  "homepage": "https://github.com/mightyhammerheadtree/hydra",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "private": true,
+  "scripts": {
+    "start": "node hydra-server.js 8080",
+    "server:bun": "bun hydra-edge-bun.js 8080",
+    "build:rust": "cd core && cargo build --release",
+    "test": "node tests.js && node tests-hydra-edge.js && node tests-sdk.js",
+    "test:core": "node tests-core.js",
+    "test:node": "node tests.js",
+    "test:edge": "node tests-hydra-edge.js",
+    "test:sdk": "node tests-sdk.js",
+    "bench": "node bench/bench.js"
+  },
+  "keywords": [
+    "proxy",
+    "wisp",
+    "pulsar",
+    "websocket",
+    "web-proxy",
+    "domainless",
+    "tcp",
+    "udp"
+  ]
+}

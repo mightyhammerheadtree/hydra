@@ -1,0 +1,93 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Hydra: Start Node server (port 8080)",
+      "detail": "Run the cross-platform Node edge: node hydra-server.js 8080 — works on Windows",
+      "type": "shell",
+      "command": "node",
+      "args": ["hydra-server.js", "8080"],
+      "options": {
+        "env": {
+          "HYDRA_HOST": "0.0.0.0"
+        }
+      },
+      "isBackground": true,
+      "presentation": {
+        "reveal": "always",
+        "panel": "dedicated",
+        "group": "hydra"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Hydra: Run all cross-platform tests",
+      "detail": "tests.js + tests-hydra-edge.js + tests-sdk.js (JS edge) — safe on Windows",
+      "type": "shell",
+      "command": "npm",
+      "args": ["test"],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "presentation": {
+        "reveal": "always",
+        "panel": "shared",
+        "group": "hydra"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "Hydra: Run Node edge tests (tests.js)",
+      "type": "shell",
+      "command": "node",
+      "args": ["tests.js"],
+      "presentation": { "reveal": "always", "panel": "shared", "group": "hydra" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Hydra: Run HYDRA edge tests (tests-hydra-edge.js)",
+      "type": "shell",
+      "command": "node",
+      "args": ["tests-hydra-edge.js"],
+      "presentation": { "reveal": "always", "panel": "shared", "group": "hydra" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Hydra: Run SDK tests (tests-sdk.js)",
+      "detail": "On Windows the Rust-core suite is skipped automatically; the JS-edge suite still runs",
+      "type": "shell",
+      "command": "node",
+      "args": ["tests-sdk.js"],
+      "presentation": { "reveal": "always", "panel": "shared", "group": "hydra" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Hydra: Run Rust core tests (tests-core.js, Linux only)",
+      "detail": "Requires Linux and a built core/target/release/hydra-core — no-ops with a SKIP message elsewhere",
+      "type": "shell",
+      "command": "node",
+      "args": ["tests-core.js"],
+      "presentation": { "reveal": "always", "panel": "shared", "group": "hydra" },
+      "problemMatcher": []
+    },
+    {
+      "label": "Hydra: Build Rust core (Linux/WSL only)",
+      "detail": "cargo build --release in core/ — the Rust core uses epoll and cannot build/run on native Windows",
+      "type": "shell",
+      "command": "cargo build --release --manifest-path core/Cargo.toml",
+      "group": "build",
+      "presentation": { "reveal": "always", "panel": "shared", "group": "hydra" },
+      "problemMatcher": ["$rustc"]
+    },
+    {
+      "label": "Hydra: Start Bun edge (if Bun installed)",
+      "type": "shell",
+      "command": "bun",
+      "args": ["hydra-edge-bun.js", "8080"],
+      "isBackground": true,
+      "presentation": { "reveal": "always", "panel": "dedicated", "group": "hydra" },
+      "problemMatcher": []
+    }
+  ]
+}

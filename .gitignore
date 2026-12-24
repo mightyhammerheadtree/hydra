@@ -1,0 +1,22 @@
+# --- Rust build artifacts (Linux-only core; produced by `cargo build`) ---
+/target/
+/core/target/
+**/*.rs.bk
+# prebuilt binaries (build artifacts, platform-specific)
+hydra-core
+core/core
+*.exe
+
+# --- Node / JS ---
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# --- Editor / OS cruft ---
+.DS_Store
+Thumbs.db
+*.swp
+
+# --- Local config / secrets ---
+.env
+.env.local

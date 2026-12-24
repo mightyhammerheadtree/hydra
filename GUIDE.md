@@ -23,31 +23,44 @@ and `http://YOUR-IP:PORT/`. There is no domain to block.
 
 | File | What it is | Runtime |
 |---|---|---|
-| `hydra-core` | **The flagship server.** A single 656 KB binary, zero dependencies, written in Rust on a hand-rolled epoll reactor (no tokio, no crates). Also does its own RFC 6455 WebSocket, SHA-1, base64, HTTP/1.1, and TLS via the system OpenSSL (dlopen'd — https upstreams work; if libssl is missing it degrades with a clear error). | any Linux x64 |
+| `core/` | **The flagship server (Rust core).** A single ~656 KB binary, zero dependencies, written in Rust on a hand-rolled epoll reactor (no tokio, no crates). Also does its own RFC 6455 WebSocket, SHA-1, base64, HTTP/1.1, and TLS via the system OpenSSL (dlopen'd — https upstreams work; if libssl is missing it degrades with a clear error). Build it with `cargo build --release` (binary: `core/target/release/hydra-core`); prebuilt binaries are not committed. | Linux x64 only |
 | `hydra-server.js` | The Node.js edge server. Same endpoints, full-featured reference implementation. Runs on Node ≥ 18. | node |
 | `hydra-edge-bun.js` | The same edge server on **Bun's native primitives** (Bun.serve, native WebSocket, native fetch). | bun ≥ 1.0 |
 | `hydra-client.js` | **Embeddable client SDK** (zero dependencies, ES module + CommonJS + global). TCP/UDP streams with automatic ACK flow control, batching, reconnect + MIGRATE, and automatic port hopping. | browser, node, bun |
 | `hydra.html` | The single-file proxy frontend (iframe-based, no service worker). | served by any of the servers |
 | `inject.js` | The client-side rewriter injected into proxied pages (hooks fetch/XHR/WebSocket/Worker, rewrites dynamic URLs, bridges document.cookie + localStorage). | served with hydra.html |
-| `tests-core.js` | 14 protocol tests against the Rust core (endpoints, /f/ http+https, rewrite, cookies, wisp TCP/UDP/CONTINUE, HYDRA v1 credits/batching/migration/port-hop, wisp-js wire interop). | node |
-| `tests.js` | 22 tests for the Node edge (proxy paths, cookies, storage, CSP stripping, gzip, redirects, WS tunnel, wisp flow control). | node |
-| `tests-hydra-edge.js` | 6 HYDRA v1 tests against the JS edge, including MIGRATE. | node |
-| `tests-sdk.js` | 12 SDK tests (TCP, 1 MB, UDP, migration, RTT) against BOTH the Rust core and the JS edge (TCP, 1 MB credit-window transfer, UDP, **socket death → auto MIGRATE to the next port with the stream surviving**, RTT) against BOTH the Rust core and the JS edge. | node |
-| `bench-results.txt` | Throughput/RTT benchmark results (all servers vs direct baselines vs wisp-js reference vs WebRTC DataChannels). | — |
-| `domainless-web-proxy-analysis.md` | The original technology analysis (wisp, pulsar, 0k, sandstone, wasmer, GitHub Pages hosting). | — |
+| `tests-core.js` | 14 protocol tests against the Rust core (endpoints, /f/ http+https, rewrite, cookies, wisp TCP/UDP/CONTINUE, HYDRA v1 credits/batching/migration/port-hop, wisp-js wire interop). Linux only — prints `SKIPPED` and exits 0 elsewhere. | node (Linux) |
+| `tests.js` | 22 tests for the Node edge (proxy paths, cookies, storage, CSP stripping, gzip, redirects, WS tunnel, wisp flow control). | node (all platforms) |
+| `tests-hydra-edge.js` | 6 HYDRA v1 tests against the JS edge, including MIGRATE. | node (all platforms) |
+| `tests-sdk.js` | SDK tests (TCP, 1 MB, UDP, migration, RTT) against the Rust core **and** the JS edge — including **socket death → auto MIGRATE to the next port with the stream surviving, RTT. On non-Linux the Rust suite is skipped and the JS-edge suite still runs. | node |
+| `test-site.js` | Local test site exercising CSS/JS/ESM/WASM/fetch/XHR/cookies/localStorage/WebSocket/forms/redirects/gzip. | node |
+| `bench/bench.js` | Throughput/RTT benchmark suite (direct TCP baseline, Hydra WISP, reference wisp-js, /f/ proxy, WebRTC DataChannels). Optional deps in `bench/package.json`. | node |
+| `scripts-hydra-dbg/hydra-perf.js` | Parity/perf harness comparing HYDRA vs WISP on the Rust core. | node |
+| `.vscode/` | VS Code launch/task configs — F5-to-run/debug the Node edge and run tests on Windows (see README). | VS Code |
 
-The full source of the Rust core is in `scripts/hydra/core/src/` (reactor,
+The full source of the Rust core is in `core/src/` (reactor,
 protocol, HTTP, rewrite, TLS, session, ws, sys, sha1, base64 — ~5,000 lines,
-heavily commented).
+heavily commented). The frontend/rewriter are embedded in the binary via
+`include_bytes!` from `hydra.html` / `inject.js` at the repo root, so keep
+those files next to `core/`.
 
 ---
 
 ## Quick start
 
-### Rust core (recommended: fastest, single file)
+> **On Windows?** The Rust core is Linux-only (epoll reactor) and cannot
+> run there. Use the Node edge instead — open this folder in VS Code and
+> press F5 on **“Hydra Server (Node, port 8080)”**, or run
+> `node hydra-server.js 8080`. Full step-by-step Windows/VS Code setup is
+> in [README.md](README.md#quick-start--windows-with-vs-code-recommended-on-windows).
+
+### Rust core (recommended on Linux: fastest, single file)
+
+Build first (prebuilt binaries are not committed — see `.gitignore`):
 
 ```bash
-./hydra-core --ports 8080,8081,8082-8085 --workers 4
+cargo build --release --manifest-path core/Cargo.toml
+./core/target/release/hydra-core --ports 8080,8081,8082-8085 --workers 4
 # then open http://YOUR-IP:8080/  from any device
 ```
 
@@ -61,11 +74,17 @@ heavily commented).
 - Needs libssl on the machine for https *upstreams* (http upstreams and
   all protocols work without it).
 
-### Node edge
+### Node edge (cross-platform — the Windows-friendly server)
 
 ```bash
 node hydra-server.js 8080
+# or: npm start
 ```
+
+Zero npm dependencies (Node ≥ 18 builtins only), so there is no install
+step. In VS Code, use the `.vscode/launch.json` / `.vscode/tasks.json`
+configs checked into this repo (F5, or *Tasks: Run Task →
+“Hydra: Start Node server (port 8080)”*).
 
 ### Bun edge (native speed)
 
@@ -193,7 +212,7 @@ on `/wisp` for compatibility.
 
 ---
 
-## Benchmark summary (loopback, 32 MB transfers; see bench-results.txt)
+## Benchmark summary (loopback, 32 MB transfers; reproduce with `bench/bench.js`)
 
 After the zero-copy fast path (whole-buffer handoff from the read buffer into
 the priority lanes, WS frame headers written and patched directly in the
@@ -230,7 +249,12 @@ wisp-js's official packet serializer.
 - `tests-sdk.js` — **12/12** (SDK against Rust core AND Node edge; 4/4
   quick suite against the Bun edge: connect, TCP echo, 1 MB, migration)
 
-Run them: `node tests-core.js` etc. (they start their own servers).
+Run them: `node tests.js`, `node tests-hydra-edge.js`, `node tests-sdk.js`
+(all start their own servers; `npm test` runs the cross-platform set, and
+VS Code tasks/launch configs cover the same suites). `node tests-core.js`
+needs Linux plus a built `core/target/release/hydra-core`; on Windows/macOS
+it prints `SKIPPED` and exits 0 — use the Node-edge suites above instead.
+The Rust-core half of `tests-sdk.js` likewise skips off Linux.
 
 ## Security: your IP and strangers
 
@@ -248,7 +272,7 @@ Two separate concerns:
    (same as an unauthenticated wisp server). With it:
 
    ```bash
-   ./hydra-core --ports 8080,8081 --auth "a-long-random-secret"
+   ./core/target/release/hydra-core --ports 8080,8081 --auth "a-long-random-secret"
    # node edge:  node hydra-server.js 8080 --auth "secret"   (or HYDRA_AUTH env)
    # bun edge:   bun hydra-edge-bun.js 8080 --auth "secret"
    ```

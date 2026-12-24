@@ -1,2 +1,222 @@
-# hydra
-proxy backend made in rust and is avaible in applications similar to pulsar and wisp protocol
+# Hydra
+
+**A domain-less proxy backend — successor to WISP / Pulsar-style protocols.**
+
+Hydra serves everything from a single IP address and port, with no domain
+name, no TLS certificate, and no CDN. A browser connects over WebSocket to
+`ws://YOUR-IP:PORT/hydra` (Hydra v1) or `ws://YOUR-IP:PORT/wisp` (WISP v1
+compatible), and from there Hydra provides:
+
+1. **Raw TCP & UDP streams** (`HYDRA v1`) — for games, app backends, and
+   anything that speaks sockets. Includes credit-based flow control,
+   priority lanes, frame batching, and **stream migration**: if one port is
+   blocked or the socket dies, live connections survive a hop to another
+   port.
+2. **WISP v1 compatibility** — existing wisp / epoxy / libcurl.js clients
+   work unchanged on `/wisp`.
+3. **A full HTTP fetch proxy with rewriting** (`/f/...`) plus a single-file
+   browser frontend (`hydra.html` + `inject.js`) — a working web proxy with
+   cookies, localStorage, WASM, ESM modules, and WebSocket tunnelling.
+
+> 📖 **Deep dive:** architecture, the HYDRA v1 wire protocol, the SDK API,
+> and security notes live in [GUIDE.md](GUIDE.md).
+
+---
+
+## Repository layout
+
+All source is checked in directly in this repo (no archives to unpack):
+
+| Path | What it is |
+|---|---|
+| `core/` | **Rust core** — the flagship server. Zero dependencies, hand-rolled epoll reactor, own WebSocket/SHA-1/base64/HTTP/TLS stack. Source in `core/src/`. **Linux only** (see below). |
+| `hydra-server.js` | **Node edge server** — same endpoints, pure Node builtins, zero `npm install`. Runs on Windows, macOS, and Linux. |
+| `hydra-edge-bun.js` | Bun-native edge server (optional, needs [Bun](https://bun.sh)). |
+| `hydra-client.js` | Embeddable client SDK for browsers, Node, and Bun (TCP/UDP, auto-reconnect + MIGRATE, port hopping). |
+| `hydra.html` / `inject.js` | Browser frontend + the page rewriter injected into proxied sites. |
+| `tests.js` | 22 tests for the Node edge — **cross-platform**. |
+| `tests-hydra-edge.js` | 6 HYDRA v1 tests for the JS edge — **cross-platform**. |
+| `tests-sdk.js` | SDK tests — JS-edge part is cross-platform; Rust-core part skips on non-Linux. |
+| `tests-core.js` | 14 protocol tests for the Rust core — **Linux only** (skips cleanly elsewhere). |
+| `bench/bench.js` | Throughput/RTT benchmark suite (optional deps, see `bench/package.json`). |
+| `test-site.js` | Local test site exercising CSS/JS/ESM/WASM/fetch/cookies/WebSocket. |
+| `scripts-hydra-dbg/hydra-perf.js` | Parity/perf harness used during development. |
+| `.vscode/` | Ready-made VS Code launch + task configs (see below). |
+
+---
+
+## Quick start — Windows with VS Code (recommended on Windows)
+
+You don't need Rust, WSL, or Docker on Windows. The **Node edge** is the
+Windows-supported server: it has zero npm dependencies.
+
+### 1. Install prerequisites (once)
+
+- **Node.js ≥ 18** — <https://nodejs.org> (pick the LTS installer; tick
+  "Add to PATH").
+- **VS Code** — <https://code.visualstudio.com>.
+
+That's it. There is **no `npm install` step** for the server or the tests —
+everything uses Node builtins only.
+
+### 2. Open the repo in VS Code
+
+```powershell
+cd path\to\hydra
+code .
+```
+
+If VS Code suggests extensions for this workspace (Rust helpers for the
+Linux core), you can accept or ignore them — the Node server/tests need no
+extensions at all.
+
+### 3. Run the server
+
+Pick whichever you like:
+
+- **VS Code debugger (F5):** open the Run and Debug panel (`Ctrl+Shift+D`),
+  choose **“Hydra Server (Node, port 8080)”**, press `F5`. Set breakpoints in
+  `hydra-server.js` and they will hit.
+- **VS Code task:** `Ctrl+Shift+P` → *Tasks: Run Task* →
+  **“Hydra: Start Node server (port 8080)”**.
+- **Integrated terminal** (`Ctrl+`` ` ``):
+  ```powershell
+  node hydra-server.js 8080
+  # or equivalently:
+  npm start
+  ```
+
+Then open <http://127.0.0.1:8080/> in your browser (the server also prints
+your LAN address so other devices can use it). The Windows Firewall prompt
+may appear the first time — allow access on private networks if you want
+other devices/VMs to reach it; it's not needed for `127.0.0.1` alone.
+
+> **Requires `--auth`?** Use the *“Hydra Server (Node, with --auth)”* launch
+> config (it prompts for the secret), or run
+> `node hydra-server.js 8080 --auth "a-long-random-secret"`.
+> Clients then connect with `?key=<secret>` (the SDK takes an `auth` option).
+
+### 4. Run the tests
+
+- **VS Code tasks:** *Tasks: Run Task* → **“Hydra: Run all cross-platform
+  tests”** (this is also the default `Ctrl+Shift+B` build task), or
+- **Run and Debug panel:** choose e.g. *“Run Node Edge Tests (tests.js)”*
+  for a breakpoint-friendly run, or
+- **Terminal:**
+  ```powershell
+  npm test                 # tests.js + tests-hydra-edge.js + tests-sdk.js
+  npm run test:node        # just tests.js (22 tests)
+  npm run test:edge        # just tests-hydra-edge.js (6 tests)
+  npm run test:sdk         # SDK tests (Rust part auto-skips on Windows)
+  ```
+
+Expected on Windows: all JS-edge tests pass; `tests-sdk.js` prints
+`SKIPPED RUST CORE: ... requires Linux` and still passes the JS-edge suite;
+`node tests-core.js` prints a `SKIPPED` message and exits 0. That skip is
+by design, not a failure.
+
+### Terminal equivalent (no VS Code needed)
+
+```powershell
+node hydra-server.js 8080   # server   -> http://127.0.0.1:8080/
+npm test                    # all cross-platform tests
+```
+
+---
+
+## Quick start — Linux (Rust core, fastest)
+
+The Rust core is the recommended server for a public Linux box: one static
+binary, zero dependencies, highest throughput.
+
+```bash
+# build (once) — needs a Rust toolchain: https://rustup.rs
+cargo build --release --manifest-path core/Cargo.toml
+# or: cd core && cargo build --release
+
+# run — every port serves ALL endpoints, so clients can port-hop
+./core/target/release/hydra-core --ports 8080,8081,8082-8085 --workers 4
+# then open http://YOUR-IP:8080/
+
+# with auth:
+./core/target/release/hydra-core --ports 8080,8081 --auth "a-long-random-secret"
+```
+
+The frontend and rewriter are embedded in the binary, so no other files are
+needed at runtime. HTTPS *upstreams* use the system OpenSSL (libssl) if
+present and degrade with a clear error if not.
+
+On Linux the full test suite also runs:
+
+```bash
+node tests-core.js   # Rust core (14 tests; binary must be built first)
+npm test             # cross-platform JS suites
+```
+
+### Bun edge (optional, any OS with Bun installed)
+
+```bash
+bun hydra-edge-bun.js 8080
+# or: npm run server:bun
+```
+
+---
+
+## What runs where?
+
+| | Node edge (`hydra-server.js`) | Bun edge | Rust core (`core/`) |
+|---|---|---|---|
+| Windows | ✅ | ✅ if Bun installed | ❌ (epoll/Unix APIs) |
+| macOS | ✅ | ✅ if Bun installed | ❌ (epoll/Unix APIs) |
+| Linux | ✅ | ✅ if Bun installed | ✅ (build with cargo) |
+| Needs install | Node ≥ 18 only | Bun ≥ 1.0 | Rust toolchain for building |
+
+The Rust core intentionally uses a hand-rolled Linux epoll reactor with
+`std::os::unix` sockets — that's why it can't run on Windows/macOS, and why
+`tests-core.js` / the Rust half of `tests-sdk.js` skip there instead of
+crashing. For Windows development use the Node edge (or use WSL2/Linux for
+the Rust core).
+
+---
+
+## Endpoints (all servers)
+
+| URL | What |
+|---|---|
+| `http://HOST:PORT/` | Browser frontend (`hydra.html`) |
+| `ws://HOST:PORT/hydra` | HYDRA v1 protocol (SDK / TCP / UDP streams) |
+| `ws://HOST:PORT/wisp` | WISP v1 protocol (legacy clients) |
+| `http://HOST:PORT/f/...` | HTTP fetch proxy (rewriting) |
+| `http://HOST:PORT/api/stats` | Server stats |
+| `http://HOST:PORT/healthz` | Health check |
+
+---
+
+## Using the client SDK
+
+`hydra-client.js` gives any browser app TCP/UDP streams through Hydra:
+
+```js
+import { HydraClient } from './hydra-client.js';
+
+const hydra = new HydraClient([
+  'ws://203.0.113.7:8080/hydra',
+  'ws://203.0.113.7:8081/hydra',   // extra ports = automatic port hopping
+], { auth: 'your-secret' });        // omit if server runs without --auth
+
+await hydra.connect();
+const sock = hydra.open('game.example.com', 7777, { prio: 0 });
+sock.onmessage = (data) => { /* Uint8Array from your server */ };
+sock.send(new TextEncoder().encode('hello'));
+```
+
+See [GUIDE.md](GUIDE.md) for flow control, priorities, migration, the full
+wire protocol, Unity WebGL notes, and benchmarks.
+
+---
+
+## Security note
+
+Without `--auth`, anyone who can reach your port has an open proxy (same as
+an unauthenticated WISP server). For anything public, always run with
+`--auth "a-long-random-secret"` — see "Security" in [GUIDE.md](GUIDE.md).
