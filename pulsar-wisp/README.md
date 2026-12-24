@@ -109,6 +109,13 @@ armored sibling, not a replacement.
   `PeerTransport.feed()` already fires the newer event shape as
   forward-compat insurance, but unpinning requires reworking the DTLS
   feeding path. Pulsar pins the same version for the same reason.
+- **Bulk throughput is werift-bound on the server side.** Downloads are
+  credit-gated (client CONTINUE windows) and paced on DataChannel
+  `bufferedAmount` — without pacing, bursty feeds fragment into thousands of
+  1200B UDP datagrams, overflow socket buffers, and collapse werift's SCTP
+  cwnd (~0.3 MiB/s measured in `bench/`). With pacing, a 20 MiB loopback
+  transfer runs ~10 MiB/s in the bench (browser-native SCTP clients do far
+  better; the bottleneck is the Node DTLS/SCTP stack, not WISP).
 - The advertised candidate IP must be reachable by the browser (public VPS
   IP, LAN IP, or `127.0.0.1` for local testing). No STUN/TURN/NAT traversal
   beyond that — same constraint as Pulsar direct mode.

@@ -38,6 +38,11 @@ export const CLOSE_REASON = {
 };
 export const MAX_FRAME_PAYLOAD = 65536;
 export const TCP_CHUNK = 16384;
+// Receiver window (packets) advertised in per-stream CONTINUE grants.
+// Must match the server's INITIAL_BUFFER_PACKETS expectation loosely only:
+// CONTINUE resets the sender's credit to the granted value, so any sane
+// window works; 32 keeps parity with the server handshake.
+export const DEFAULT_BUFFER_PACKETS = 32;
 
 export function encodePacket(type, streamId, payload = new Uint8Array(0)) {
   const out = new Uint8Array(5 + payload.length);
@@ -140,6 +145,7 @@ export class WispStream {
     this._writeQueue = [];
     this._credits = Infinity; // UDP: no flow control. TCP: set by CONTINUE (incl. stream 0)
     this._creditWaiters = [];
+    this._deliveredSinceGrant = 0; // DATA packets delivered since last CONTINUE sent
     this._readableCtrl = null;
     this.readable = new ReadableStream({
       start: (c) => { this._readableCtrl = c; },
@@ -149,6 +155,16 @@ export class WispStream {
     if (this.onData) { try { this.onData(bytes); } catch { /* handler error */ } }
     if (this._readableCtrl) {
       try { this._readableCtrl.enqueue(bytes); } catch { /* closed */ }
+    }
+    // WISP flow control (download direction): as the receiving end, grant
+    // the sender a fresh window every 8 delivered packets. Without this a
+    // spec-compliant sender stalls after the initial window; the grant
+    // resets (not adds to) the sender's per-stream credit.
+    if (this.kind !== 'udp' && !this.closed) {
+      if (++this._deliveredSinceGrant >= 8) {
+        this._deliveredSinceGrant = 0;
+        this.session._sendFrame(encodeContinue(this.id, DEFAULT_BUFFER_PACKETS));
+      }
     }
   }
   _closeFromPeer(reason) {

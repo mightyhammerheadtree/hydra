@@ -1,11 +1,8 @@
-// WTWS session handling: auth on the control stream, TCP relay on
-// per-connection bidi streams, UDP associations over QUIC datagrams.
-package main
+package wtws
 
 import (
 	"context"
 	"crypto/subtle"
-	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -14,9 +11,45 @@ import (
 	"github.com/quic-go/webtransport-go"
 )
 
-type serverConfig struct {
-	token       string
-	denyPrivate bool
+// wtStream is the minimal bidi-stream surface the session handler needs.
+// *webtransport.Stream satisfies it; tests substitute in-memory fakes.
+type wtStream interface {
+	io.Reader
+	io.Writer
+	io.Closer
+	CancelRead(webtransport.StreamErrorCode)
+	CancelWrite(webtransport.StreamErrorCode)
+}
+
+// wtSession is the minimal session surface the handler needs.
+type wtSession interface {
+	Context() context.Context
+	AcceptStream(ctx context.Context) (wtStream, error)
+	SendDatagram(b []byte) error
+	ReceiveDatagram(ctx context.Context) ([]byte, error)
+	CloseWithError(webtransport.SessionErrorCode, string) error
+}
+
+type sessionAdapter struct{ s *webtransport.Session }
+
+func (a sessionAdapter) Context() context.Context { return a.s.Context() }
+
+func (a sessionAdapter) AcceptStream(ctx context.Context) (wtStream, error) {
+	st, err := a.s.AcceptStream(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+func (a sessionAdapter) SendDatagram(b []byte) error { return a.s.SendDatagram(b) }
+
+func (a sessionAdapter) ReceiveDatagram(ctx context.Context) ([]byte, error) {
+	return a.s.ReceiveDatagram(ctx)
+}
+
+func (a sessionAdapter) CloseWithError(code webtransport.SessionErrorCode, msg string) error {
+	return a.s.CloseWithError(code, msg)
 }
 
 type udpAssoc struct {
@@ -24,15 +57,25 @@ type udpAssoc struct {
 }
 
 type wtwsSession struct {
-	sess *webtransport.Session
-	cfg  serverConfig
+	sess wtSession
+	cfg  *Config
 
 	mu     sync.Mutex
 	assocs map[byte]*udpAssoc
 }
 
-func handleSession(ctx context.Context, sess *webtransport.Session, cfg serverConfig) {
-	s := &wtwsSession{sess: sess, cfg: cfg, assocs: make(map[byte]*udpAssoc)}
+func authOK(got, want string) bool {
+	if want == "" {
+		return true
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+// handleSession runs one WTWS session to completion: HELLO auth on the
+// control stream, UDP associations over datagrams, TCP relay per stream.
+// Blocks until the session context ends.
+func (srv *Server) handleSession(ctx context.Context, sess wtSession) {
+	s := &wtwsSession{sess: sess, cfg: srv.cfg, assocs: make(map[byte]*udpAssoc)}
 	defer s.closeAllAssocs()
 
 	ctrl, err := sess.AcceptStream(ctx)
@@ -44,31 +87,34 @@ func handleSession(ctx context.Context, sess *webtransport.Session, cfg serverCo
 		_ = sess.CloseWithError(1, "bad handshake")
 		return
 	}
-	if !authOK(token, cfg.token) {
+	if !authOK(token, srv.cfg.Token) {
 		_ = writeHelloReply(ctrl, false, "bad token")
 		_ = ctrl.Close()
-		_ = sess.CloseWithError(1, "unauthorized")
+		// Grace before closing the session: webtransport-go resets all
+		// streams on session close, discarding the client's unread reply
+		// buffer if the close capsule lands first. 500ms is orders of
+		// magnitude beyond loopback/WAN delivery of the (already sent)
+		// reply; honest clients close the session themselves on
+		// rejection, which ends the wait immediately.
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+			_ = sess.CloseWithError(1, "unauthorized")
+		}
 		return
 	}
 	if err := writeHelloReply(ctrl, true, ""); err != nil {
 		return
 	}
 
-	// Control stream drives UDP associations for the life of the session.
+	// Control stream drives UDP associations for the life of the session;
+	// incoming datagrams route to associations; every later bidi stream
+	// is one relayed TCP connection.
 	go s.controlLoop(ctx, ctrl)
-	// Incoming datagrams are routed to UDP associations.
 	go s.datagramLoop(ctx)
-	// Every later bidi stream is one TCP connection.
 	go s.acceptTCPStreams(ctx)
 
 	<-ctx.Done()
-}
-
-func authOK(got, want string) bool {
-	if want == "" {
-		return true
-	}
-	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
 
 func (s *wtwsSession) closeAllAssocs() {
@@ -82,7 +128,7 @@ func (s *wtwsSession) closeAllAssocs() {
 
 // --- control stream ---------------------------------------------------------
 
-func (s *wtwsSession) controlLoop(ctx context.Context, ctrl *webtransport.Stream) {
+func (s *wtwsSession) controlLoop(ctx context.Context, ctrl wtStream) {
 	defer func() {
 		// The control stream is the session's lifeline; if it dies the
 		// session is unusable.
@@ -115,7 +161,7 @@ func (s *wtwsSession) controlLoop(ctx context.Context, ctrl *webtransport.Stream
 			if werr := writeAssociateReply(ctrl, id, true, ""); werr != nil {
 				return
 			}
-			go s.udpReadPump(ctx, id, conn)
+			go s.udpReadPump(id, conn)
 		case frameRelease:
 			idb, err := readExact(ctrl, 1)
 			if err != nil {
@@ -133,15 +179,15 @@ func (s *wtwsSession) controlLoop(ctx context.Context, ctrl *webtransport.Stream
 	}
 }
 
-func (s *wtwsSession) udpReadPump(ctx context.Context, id byte, conn *net.UDPConn) {
+func (s *wtwsSession) udpReadPump(id byte, conn *net.UDPConn) {
 	buf := make([]byte, 65535)
 	for {
 		n, err := conn.Read(buf)
 		if err != nil {
 			return
 		}
-		// Oversized-for-datagram replies are dropped (QUIC datagram size
-		// limits); TCP streams have no such limit.
+		// Oversized-for-datagram replies are dropped by SendDatagram's
+		// error (ignored here); TCP streams have no such limit.
 		_ = s.sess.SendDatagram(encodeDatagram(id, buf[:n]))
 	}
 }
@@ -178,12 +224,25 @@ func (s *wtwsSession) acceptTCPStreams(ctx context.Context) {
 	}
 }
 
-func (s *wtwsSession) handleTCPStream(ctx context.Context, st *webtransport.Stream) {
+var relayBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
+
+func relayCopy(dst io.Writer, src io.Reader) {
+	buf := relayBufPool.Get().(*[]byte)
+	defer relayBufPool.Put(buf)
+	_, _ = io.CopyBuffer(dst, src, *buf)
+}
+
+func (s *wtwsSession) handleTCPStream(ctx context.Context, st wtStream) {
 	defer func() { _ = st.Close() }()
 
 	host, port, err := readConnect(st)
 	if err != nil {
-		_ = st.CancelRead(0)
+		st.CancelRead(0)
 		return
 	}
 	conn, err := s.cfg.dialTCP(ctx, host, port)
@@ -201,14 +260,14 @@ func (s *wtwsSession) handleTCPStream(ctx context.Context, st *webtransport.Stre
 	// truncating the other direction. Session teardown cancels both.
 	done := make(chan struct{}, 2)
 	go func() {
-		_, _ = io.Copy(conn, st)
+		relayCopy(conn, st)
 		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
 		done <- struct{}{}
 	}()
 	go func() {
-		_, _ = io.Copy(st, conn)
+		relayCopy(st, conn)
 		_ = st.Close()
 		done <- struct{}{}
 	}()
@@ -228,69 +287,4 @@ func (s *wtwsSession) handleTCPStream(ctx context.Context, st *webtransport.Stre
 			}
 		}
 	}
-}
-
-// --- dialing (with optional --deny-private SSRF guard) ----------------------
-
-func isDeniedIP(ip net.IP) bool {
-	if ip4 := ip.To4(); ip4 != nil {
-		o := ip4
-		return o[0] == 0 || o[0] == 10 || o[0] == 127 || o[0] >= 224 ||
-			(o[0] == 100 && (o[1]&0xC0) == 0x40) || // CGNAT 100.64/10
-			(o[0] == 169 && o[1] == 254) || // link-local incl. cloud metadata
-			(o[0] == 172 && (o[1]&0xF0) == 16) ||
-			(o[0] == 192 && o[1] == 168) ||
-			(o[0] == 198 && (o[1]&0xFE) == 18) // benchmarking 198.18/15
-	}
-	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsMulticast() ||
-		(len(ip) == net.IPv6len && (ip[0]&0xFE) == 0xFC) // ULA fc00::/7
-}
-
-// resolveAllowed resolves host to IPs, dropping denied ones when the
-// deny-private policy is on. Errors when nothing allowed remains.
-func (cfg serverConfig) resolveAllowed(ctx context.Context, host string) ([]net.IP, error) {
-	if ip := net.ParseIP(host); ip != nil {
-		if cfg.denyPrivate && isDeniedIP(ip) {
-			return nil, errDenied
-		}
-		return []net.IP{ip}, nil
-	}
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.denyPrivate {
-		kept := ips[:0]
-		for _, ip := range ips {
-			if !isDeniedIP(ip) {
-				kept = append(kept, ip)
-			}
-		}
-		ips = kept
-		if len(ips) == 0 {
-			return nil, errDenied
-		}
-	}
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("no addresses for host %q", host)
-	}
-	return ips, nil
-}
-
-func (cfg serverConfig) dialTCP(ctx context.Context, host string, port uint16) (net.Conn, error) {
-	ips, err := cfg.resolveAllowed(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	d := net.Dialer{Timeout: 10 * time.Second}
-	return d.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), fmt.Sprint(port)))
-}
-
-func (cfg serverConfig) dialUDP(ctx context.Context, host string, port uint16) (*net.UDPConn, error) {
-	ips, err := cfg.resolveAllowed(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	return net.DialUDP("udp", nil, &net.UDPAddr{IP: ips[0], Port: int(port)})
 }

@@ -61,11 +61,17 @@ you upgrade WTWS.
 
 ## Limitations (v1, by design)
 
-- **GET only.** Form POSTs, logins, and anything cookie-backed won't work.
-- **Simple rewriting.** `srcset`, JS-built URLs, and `fetch()` calls inside
-  target pages are not rewritten (unlike Ultraviolet). Most article/wiki/news
-  pages browse fine; JS-heavy apps partially.
-- Whole responses are buffered (no streaming/downloads > RAM).
+- **Rewriting is regex-simple.** HTML `href/src/action/poster/srcset`,
+  inline CSS `url()`, and stylesheet `url()`/`@import` are rewritten; JS-built
+  URLs are not. In-page `fetch()`/XHR/EventSource still work via the service
+  worker's route decision (`NWCodec.decideRoute`), which re-roots same-origin
+  and same-target-origin requests onto the tunnel. WebSocket cannot be
+  intercepted by a service worker and is not proxied.
+- **Methods/Range/cookies ride along.** The helper forwards method, body,
+  `Range`, conditional headers and `Cookie`; responses stream (no whole-body
+  buffering), so SSE and media seeking work. Note `Set-Cookie` cannot be set
+  by a service-worker-synthesized response (forbidden header), so cookie
+  sessions depend on the forwarded `Cookie` request header.
 - Chrome/Edge/Firefox with WebTransport; the SW uses dynamic `import()` for
   the WTWS client (module service workers are avoided for compatibility).
 

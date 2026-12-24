@@ -73,6 +73,12 @@ node wtws/server.mjs [flags]
   --cert-file wtws-cert.pem
 ```
 
+The same options exist in the Go implementation — either embed it
+(`wtws.NewServer(wtws.Config{...})`, see `wtws/README.md`) or run the
+standalone binary: `cd wtws && go run ./cmd/wtwsd --addr :4433 --token …`.
+Transport benchmarks (WTWS/Go vs Pulsar Direct vs finalwisp's published
+numbers): `bench/TRANSPORTS.md`.
+
 ## Wire protocol (WTWS/1)
 
 One WebTransport session = one WTWS connection. The **first** bidirectional
@@ -90,7 +96,8 @@ stream is the control stream; every later stream is one TCP connection.
 `hostPort` = `[u16 hostLen][host][u16 port BE]`. UDP payloads ride QUIC
 datagrams as `[assocId][payload]`. Stream closes are half-close aware (FIN
 propagates). Reference implementations: `wtws/session.mjs` (Node, tested) and
-`wtws/protocol.go` + `wtws/session.go` (Go backend scaffold — same protocol).
+the Go module in `wtws/*.go` (byte-compatible, `go test ./...` green;
+embeddable via `wtws.NewServer` — see `wtws/README.md`).
 
 ## Security notes
 
@@ -110,8 +117,9 @@ propagates). Reference implementations: `wtws/session.mjs` (Node, tested) and
 - Node ≥ 18. `npm install` fetches a prebuilt addon
   (`@webtransport-bun/webtransport`): Windows x64, macOS arm64/x64, Linux x64.
 - Linux builds need **glibc ≥ 2.38** (Ubuntu 24.04+, Debian 13+). On older
-  Linux the addon fails to load with a clear message — the Go backend
-  (`wtws/*.go`, needs Go ≥ 1.26) is the planned escape hatch.
+  Linux the addon fails to load with a clear message — use the Go backend
+  (`wtws/*.go`, Go ≥ 1.23, pure Go over quic-go) instead; it speaks the
+  identical wire protocol (`cd wtws && go run ./cmd/wtwsd`).
 - Browsers need a secure context and WebTransport support (Chrome/Edge,
   Firefox, Safari 26.4+). With a real domain cert you can skip hash pinning.
 
@@ -130,6 +138,19 @@ npm run test:pulsar-wisp
 
 See [`pulsar-wisp/README.md`](pulsar-wisp/README.md) for the architecture
 and an honest WTWS/Pulsar/WISP/pulsar-wisp comparison.
+
+## nanoweb over pulsar-wisp
+
+`nanoweb-pulsarwisp/` runs the same nanoweb client/helper stack over
+pulsar-wisp instead of WTWS (`npm run start:nanoweb-pulsarwisp`).
+
+## Benchmark
+
+`bench/` races the two nanoweb architectures (WTWS vs pulsar-wisp) against
+simulated youtube/yewtu.be/bing/chatgpt/discord/now.gg archetypes over three
+improvement generations: support coverage, graph-load speed, and bulk
+transfer. Findings in [`bench/RESULTS.md`](bench/RESULTS.md) — including a
+>4 MiB pulsar-wisp download deadlock found and fixed along the way.
 
 ## Tests
 

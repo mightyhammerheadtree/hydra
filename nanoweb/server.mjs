@@ -15,6 +15,7 @@
 //                           [--static-host 127.0.0.1] [--static-port 8080]
 //                           [--app-port 18080]
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadOrCreateCert } from '../wtws/cert.mjs';
@@ -35,7 +36,8 @@ function encodeTarget(str) {
 // Turns target-site URLs into /p/<b64url> routes so the service worker keeps
 // navigation + subresources inside the tunnel. Deliberately simple (this is
 // the anti-Ultraviolet): attributes href/src/action/poster and CSS url().
-// Not rewritten: srcset, JS-driven navigation, <base> is honored once (below).
+// JS-driven navigation is not rewritten here (the service worker's
+// NWCodec.decideRoute covers fetch/XHR/EventSource instead).
 export function rewriteHtml(html, finalUrl) {
   let base = finalUrl;
   const baseMatch = html.match(/<base[^>]*\bhref\s*=\s*["']([^"']*)["']/i);
@@ -54,6 +56,19 @@ export function rewriteHtml(html, finalUrl) {
       return val;
     }
   };
+  // srcset: rewrite each candidate URL (data: URIs pass through via
+  // proxify's guards). URLs containing literal commas are not handled.
+  html = html.replace(/\bsrcset\s*=\s*("([^"]*)"|'([^']*)')/gi, (m, quoted, dq, sq) => {
+    const val = dq !== undefined ? dq : sq;
+    const rewritten = val.split(',').map((cand) => {
+      const t = cand.trim();
+      if (!t) return cand;
+      const parts = t.split(/\s+/);
+      const prox = proxify(parts[0]);
+      return parts.length > 1 ? prox + ' ' + parts.slice(1).join(' ') : prox;
+    }).join(', ');
+    return `srcset=${quoted[0]}${rewritten}${quoted[0]}`;
+  });
   html = html.replace(/\b(href|src|action|poster)\s*=\s*("([^"]*)"|'([^']*)')/gi, (m, attr, quoted, dq, sq) => {
     const val = dq !== undefined ? dq : sq;
     return `${attr}=${quoted[0]}${proxify(val)}${quoted[0]}`;
@@ -66,8 +81,44 @@ export function rewriteHtml(html, finalUrl) {
   return html;
 }
 
+// --- minimal CSS rewriting ----------------------------------------------------------
+// Stylesheets fetched through the tunnel must not leak raw target URLs:
+// url(...) and @import references are re-rooted the same way as HTML attrs.
+export function rewriteCss(css, finalUrl) {
+  const proxify = (val) => {
+    const v = String(val).trim();
+    if (!v || v.startsWith('#') || /^(javascript|data|blob|mailto|tel|about):/i.test(v)) return val;
+    try {
+      const abs = new URL(v, finalUrl);
+      if (abs.protocol !== 'http:' && abs.protocol !== 'https:') return val;
+      return '/p/' + encodeTarget(abs.href);
+    } catch {
+      return val;
+    }
+  };
+  let out = css.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)'"\s]+))\s*\)/gi, (m, dq, sq, uq) => {
+    const val = dq !== undefined ? dq : (sq !== undefined ? sq : uq);
+    const q = dq !== undefined ? '"' : (sq !== undefined ? "'" : '');
+    return `url(${q}${proxify(val)}${q})`;
+  });
+  out = out.replace(/@import\s+(?:"([^"]*)"|'([^']*)')/gi, (m, dq, sq) => {
+    return `@import "${proxify(dq !== undefined ? dq : sq)}"`;
+  });
+  return out;
+}
+
 // --- loopback fetch helper --------------------------------------------------------
-export async function handleAppFetch(targetUrl) {
+const FORWARD_REQ_HEADERS = ['range', 'cookie', 'content-type', 'if-none-match', 'if-modified-since'];
+const FORWARD_RES_HEADERS = ['content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified', 'cache-control', 'expires', 'vary', 'location'];
+
+// Fetch a target URL server-side (browsers cannot terminate TLS over a raw
+// tunnel stream). opts: { method, headers, body } forwarded from the tunnel
+// client (the SW passes the page request's method/body/Range/etc.).
+// Returns { status, contentType, finalUrl, headers, body } where body is a
+// Buffer for rewritten text (HTML/CSS) or a web ReadableStream for streamed
+// passthrough (binary, media, SSE...). Upstream is asked for identity
+// encoding so streamed bytes — and any forwarded content-length — stay exact.
+export async function handleAppFetch(targetUrl, opts = {}) {
   let target;
   try {
     target = new URL(targetUrl);
@@ -77,21 +128,51 @@ export async function handleAppFetch(targetUrl) {
   if (target.protocol !== 'http:' && target.protocol !== 'https:') {
     return { status: 400, contentType: 'text/plain', body: Buffer.from('nanoweb: only http/https targets\n') };
   }
+  const method = String(opts.method || 'GET').toUpperCase();
+  const upHeaders = {
+    'user-agent': UA,
+    accept: '*/*',
+    'accept-language': 'en-US,en;q=0.9',
+    'accept-encoding': 'identity',
+  };
+  if (opts.headers) {
+    for (const k of FORWARD_REQ_HEADERS) {
+      const v = opts.headers[k];
+      if (v !== undefined) upHeaders[k] = Array.isArray(v) ? v.join('; ') : v;
+    }
+  }
   let res;
   try {
-    res = await fetch(target.href, {
-      redirect: 'follow',
-      headers: { 'user-agent': UA, accept: '*/*', 'accept-language': 'en-US,en;q=0.9' },
-    });
+    const init = { method, redirect: 'follow', headers: upHeaders };
+    if (opts.body != null && method !== 'GET' && method !== 'HEAD') init.body = opts.body;
+    res = await fetch(target.href, init);
   } catch (e) {
     return { status: 502, contentType: 'text/plain', body: Buffer.from('nanoweb: fetch failed: ' + ((e && e.message) || e) + '\n') };
   }
-  let body = Buffer.from(await res.arrayBuffer());
   const contentType = res.headers.get('content-type') || 'application/octet-stream';
-  if (/text\/html/i.test(contentType)) {
-    body = Buffer.from(rewriteHtml(body.toString('utf8'), res.url), 'utf8');
+  const outHeaders = {};
+  for (const k of FORWARD_RES_HEADERS) {
+    const v = res.headers.get(k);
+    if (v != null) outHeaders[k] = v;
   }
-  return { status: res.status, contentType, finalUrl: res.url, body };
+  const setCookie = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+  if (setCookie.length) outHeaders['set-cookie'] = setCookie;
+  if (method === 'HEAD') {
+    return { status: res.status, contentType, finalUrl: res.url, body: Buffer.alloc(0), headers: outHeaders };
+  }
+  if (/text\/html/i.test(contentType)) {
+    const text = Buffer.from(await res.arrayBuffer()).toString('utf8');
+    const body = Buffer.from(rewriteHtml(text, res.url), 'utf8');
+    return { status: res.status, contentType, finalUrl: res.url, body, headers: { ...outHeaders, 'content-length': String(body.length) } };
+  }
+  if (/text\/css/i.test(contentType)) {
+    const text = Buffer.from(await res.arrayBuffer()).toString('utf8');
+    const body = Buffer.from(rewriteCss(text, res.url), 'utf8');
+    return { status: res.status, contentType, finalUrl: res.url, body, headers: { ...outHeaders, 'content-length': String(body.length) } };
+  }
+  return { status: res.status, contentType, finalUrl: res.url, body: res.body, headers: outHeaders };
 }
 
 export function createAppServer() {
@@ -104,15 +185,46 @@ export function createAppServer() {
         return;
       }
       const target = u.searchParams.get('u') || '';
-      const out = await handleAppFetch(target);
-      const headers = {
-        'content-type': out.contentType,
-        'content-length': out.body.length,
+      const method = (req.method || 'GET').toUpperCase();
+      let reqBody = null;
+      if (method !== 'GET' && method !== 'HEAD') {
+        const chunks = [];
+        let total = 0;
+        for await (const c of req) {
+          total += c.length;
+          if (total > 16 * 1024 * 1024) {
+            res.writeHead(413, { 'content-type': 'text/plain' });
+            res.end('nanoweb: request body too large\n');
+            return;
+          }
+          chunks.push(c);
+        }
+        reqBody = Buffer.concat(chunks);
+      }
+      const headers = {};
+      for (const k of FORWARD_REQ_HEADERS) {
+        if (req.headers[k] !== undefined) headers[k] = req.headers[k];
+      }
+      const out = await handleAppFetch(target, { method, headers, body: reqBody });
+      const respHeaders = {
+        'content-type': out.contentType || 'application/octet-stream',
         connection: 'close',
       };
-      if (out.finalUrl) headers['x-nw-final-url'] = out.finalUrl;
-      res.writeHead(out.status, headers);
-      res.end(out.body);
+      const oh = out.headers || {};
+      for (const k of FORWARD_RES_HEADERS) {
+        if (oh[k] !== undefined) respHeaders[k] = oh[k];
+      }
+      if (oh['set-cookie']) respHeaders['set-cookie'] = oh['set-cookie'];
+      if (Buffer.isBuffer(out.body) || out.body instanceof Uint8Array) {
+        respHeaders['content-length'] = out.body.length;
+      }
+      if (out.finalUrl) respHeaders['x-nw-final-url'] = out.finalUrl;
+      res.writeHead(out.status, respHeaders);
+      if (out.body == null) { res.end(); return; }
+      if (Buffer.isBuffer(out.body) || out.body instanceof Uint8Array) { res.end(out.body); return; }
+      const nodeStream = Readable.fromWeb(out.body);
+      nodeStream.on('error', () => { try { res.destroy(); } catch { /* response gone */ } });
+      nodeStream.pipe(res);
     } catch (e) {
       try {
         res.writeHead(500, { 'content-type': 'text/plain' });
